@@ -653,10 +653,11 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
         captureMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.flagsChanged, .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] event in
-            MainActor.assumeIsolated {
-                guard let self else { return event }
-                return self.handleCaptureEvent(event)
+            let forward = MainActor.assumeIsolated {
+                guard let self else { return true }
+                return self.handleCaptureEvent(event) != nil
             }
+            return forward ? event : nil
         }
     }
 
