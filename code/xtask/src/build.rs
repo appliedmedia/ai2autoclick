@@ -663,6 +663,8 @@ fn swift(root: &Path, executable: &Path, contract_test: bool) -> Result<Command>
     let mut command = Command::new("xcrun");
     command
         .args([
+            "--sdk",
+            "macosx",
             "swiftc",
             "-warnings-as-errors",
             "-O",
@@ -1037,8 +1039,16 @@ pub(crate) fn run(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
     for (name, program, args) in [
         ("rustc", "rustc", vec!["--version"]),
         ("cargo", "cargo", vec!["--version"]),
-        ("swift", "xcrun", vec!["swiftc", "--version"]),
-        ("sdk", "xcrun", vec!["--show-sdk-version"]),
+        (
+            "swift",
+            "xcrun",
+            vec!["--sdk", "macosx", "swiftc", "--version"],
+        ),
+        (
+            "sdk",
+            "xcrun",
+            vec!["--sdk", "macosx", "--show-sdk-version"],
+        ),
     ] {
         let mut command = Command::new(program);
         command.args(args);
