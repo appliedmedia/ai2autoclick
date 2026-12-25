@@ -17,8 +17,8 @@ use std::{
 /// Shared tooling errors always propagate to the measured command boundary.
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn Error>>;
 /// The sole generated asset directory consumed by native packaging.
-pub(crate) const TARGET: &str = "target/ai2sw/assets";
-const INPUT: &str = "code/macos/ScreenWake/Resources/Artwork";
+pub(crate) const TARGET: &str = "target/ai2ac/assets";
+const INPUT: &str = "code/macos/AutoClick/Resources/Artwork";
 const MASTERS: [(&str, u32); 4] = [
     ("app.svg", 1024),
     ("menu-off.svg", 24),

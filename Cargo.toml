@@ -2,9 +2,9 @@
 
 [workspace]
 members = [
-    "code/crates/ai2screenwake_backend",
-    "code/crates/ai2screenwake_client",
-    "code/crates/ai2screenwake_native",
+    "code/crates/ai2autoclick_backend",
+    "code/crates/ai2autoclick_client",
+    "code/crates/ai2autoclick_native",
     "code/xtask",
 ]
 resolver = "3"

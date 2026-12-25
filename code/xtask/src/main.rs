@@ -1,5 +1,5 @@
 // main.rs Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
-//! Measured, worktree-local foundation checks and native artwork export.
+//! Measured, worktree-local sanity checks, full regression checks, artwork export, and release build.
 
 pub(crate) mod assets;
 pub(crate) mod build;
@@ -18,11 +18,10 @@ use std::{
 };
 
 const EVIDENCE: &str = "target/foundation-evidence";
-const SCENARIOS: &str = "code/crates/ai2screenwake_client/tests/features/foundation.feature";
+const SCENARIOS: &str = "code/crates/ai2autoclick_client/tests/features/foundation.feature";
 const WORKERS: u8 = 3;
 const SANITY_BUDGET: Duration = Duration::from_secs(10);
 
-/// Artifact identity captured only after a successful current-source preparation.
 #[derive(Deserialize, Serialize)]
 struct Prepared {
     executable: PathBuf,
@@ -31,7 +30,6 @@ struct Prepared {
     executable_sha256: String,
 }
 
-/// Collect only worktree-local source inputs; reject symlink escapes.
 fn source_files(directory: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -55,7 +53,6 @@ fn source_files(directory: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// Tie a runner to its manifests, lockfile, bindings and executable scenarios.
 fn source_fingerprint(root: &Path) -> Result<String> {
     let mut files = vec![
         root.join("Cargo.toml"),
@@ -76,29 +73,19 @@ fn source_fingerprint(root: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-/// Prepare the exact Cucumber executable and persist its provenance.
-fn prepare(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
+fn prepare(root: &Path, sha: &str, attempt: &str) -> Result<Prepared> {
     let cargo = std::env::var_os("CARGO").ok_or("CARGO executable is unavailable")?;
-    prepare_command(root, sha, attempt, Command::new(cargo))
-}
-
-pub(crate) fn prepare_command(
-    root: &Path,
-    sha: &str,
-    attempt: &str,
-    mut cargo: Command,
-) -> Result<usize> {
     let source_sha256 = source_fingerprint(root)?;
     if head(root)? != sha {
         return Err("source changed during preparation: input HEAD mismatch".into());
     }
-    let result = cargo
+    let result = Command::new(cargo)
         .current_dir(root)
         .args([
             "test",
             "--locked",
             "-p",
-            "ai2screenwake_client",
+            "ai2autoclick_client",
             "--test",
             "foundation",
             "--no-run",
@@ -157,25 +144,31 @@ pub(crate) fn prepare_command(
         "FOUNDATION_RUNNER sha={sha} path={}",
         prepared.executable.display()
     );
-    Ok(0)
+    Ok(prepared)
 }
 
-/// Run only the prepared foundation scenarios, failing on stale artifacts or timeout.
-fn sanity(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
-    let prepared: Prepared = serde_json::from_slice(
-        &fs::read(root.join(EVIDENCE).join("prepared.json"))
-            .map_err(|error| format!("run cargo xtask prepare first: {error}"))?,
-    )?;
-    if prepared.git_sha != sha
-        || prepared.source_sha256 != source_fingerprint(root)?
-        || !prepared
-            .executable
-            .canonicalize()?
-            .starts_with(root.join("target"))
-        || prepared.executable_sha256 != checksum(&prepared.executable)?
-    {
-        return Err("prepared artifact is stale; run cargo xtask prepare at current HEAD".into());
+fn load_or_prepare(root: &Path, sha: &str, attempt: &str) -> Result<Prepared> {
+    let path = root.join(EVIDENCE).join("prepared.json");
+    if let Ok(bytes) = fs::read(&path) {
+        if let Ok(prepared) = serde_json::from_slice::<Prepared>(&bytes) {
+            if prepared.git_sha == sha
+                && prepared.source_sha256 == source_fingerprint(root)?
+                && prepared
+                    .executable
+                    .canonicalize()
+                    .is_ok_and(|p| p.starts_with(root.join("target")))
+                && checksum(&prepared.executable).is_ok_and(|sum| sum == prepared.executable_sha256)
+            {
+                return Ok(prepared);
+            }
+        }
     }
+    prepare(root, sha, attempt)
+}
+
+/// Fast representative in-memory Rust Cucumber sanity pass (zero disk/app-launch/real-waits; <=10s).
+fn sanity(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
+    let prepared = load_or_prepare(root, sha, attempt)?;
     let expected = fs::read_to_string(root.join(SCENARIOS))?
         .lines()
         .filter(|line| line.trim_start().starts_with("Scenario:"))
@@ -187,7 +180,7 @@ fn sanity(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
     let log = File::create(&log_path)?;
     let started = Instant::now();
     let mut child = Command::new(&prepared.executable)
-        .current_dir(root.join("code/crates/ai2screenwake_client"))
+        .current_dir(root.join("code/crates/ai2autoclick_client"))
         .args(["--concurrency", &WORKERS.to_string(), "--color", "never"])
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log))
@@ -227,7 +220,6 @@ fn sanity(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
     Ok(expected)
 }
 
-/// Every attempt, including failures, records both its stage and total duration.
 fn run() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -267,7 +259,7 @@ fn run() -> Result<()> {
     } else if stage == "build" {
         build::EVIDENCE
     } else if asset_stage {
-        "target/ai2sw/assets-evidence"
+        "target/ai2ac/assets-evidence"
     } else {
         EVIDENCE
     };
@@ -277,7 +269,7 @@ fn run() -> Result<()> {
     let attempt = format!("{started_at}-{}", std::process::id());
     let started = Instant::now();
     let mut result = match stage {
-        "prepare" => prepare(&root, &sha, &attempt),
+        "prepare" => prepare(&root, &sha, &attempt).map(|_| 0),
         "sanity" => sanity(&root, &sha, &attempt),
         "assets" => assets::export(&root, &sha).map(|manifest| manifest.outputs.len()),
         "assets-check" => assets::verify(&root, &sha).map(|manifest| manifest.outputs.len()),
@@ -328,7 +320,6 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-/// Exit nonzero on any failed gate, including evidence-writing failures.
 fn main() {
     if build::supervisor_entry() {
         return;

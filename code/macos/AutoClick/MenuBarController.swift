@@ -1,0 +1,1022 @@
+// MenuBarController.swift Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
+import AppKit
+
+enum MenuViewFailure: Error {
+    case statusButtonUnavailable
+    case assetsUnavailable
+}
+
+@MainActor
+private final class EscapeCloseWindow: NSWindow {
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown && event.keyCode == 53 {
+            performClose(nil)
+        } else {
+            super.sendEvent(event)
+        }
+    }
+}
+
+@MainActor
+final class MenuContentView: NSView {
+    override var acceptsFirstResponder: Bool { true }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.initialFirstResponder = self
+    }
+}
+
+enum HoverLinkAction: Equatable {
+    case installAccessibility
+    case showLog
+    case openInfo
+
+    var intent: NativeIntent {
+        switch self {
+        case .installAccessibility: return .installAccessibility
+        case .showLog: return .showLog
+        case .openInfo: return .openInfo
+        }
+    }
+}
+
+@MainActor
+private final class StatusHoverLink: NSButton {
+    let linkAction: HoverLinkAction
+    private var pressed = false
+
+    init(_ linkAction: HoverLinkAction) {
+        self.linkAction = linkAction
+        super.init(frame: .zero)
+        isBordered = false
+        setButtonType(.momentaryPushIn)
+        setAccessibilityRole(.link)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        pressed = isEnabled && contains(event)
+        highlight(pressed)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        highlight(pressed && isEnabled && contains(event))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let follow = pressed && isEnabled && contains(event)
+        cancelMousePress()
+        if follow { _ = sendAction(action, to: target) }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled, !isHiddenOrHasHiddenAncestor, window?.isVisible == true else { return false }
+        return sendAction(action, to: target)
+    }
+
+    func cancelMousePress() {
+        pressed = false
+        highlight(false)
+    }
+
+    private func contains(_ event: NSEvent) -> Bool {
+        bounds.contains(convert(event.locationInWindow, from: nil))
+    }
+}
+
+struct StatusHoverRow: Equatable {
+    let label: String
+    let value: String
+    var linkAction: HoverLinkAction? = nil
+    var path: String? = nil
+}
+
+@MainActor
+final class StatusHoverPanel: NSPanel {
+    private static let inset = NSSize(width: 8, height: 5)
+    private let captions: [NSTextField]
+    private let links = [
+        StatusHoverLink(.installAccessibility),
+        StatusHoverLink(.showLog),
+        StatusHoverLink(.openInfo),
+    ]
+    private let activate: (NativeIntent) -> Void
+    private(set) var rows: [StatusHoverRow] = []
+    private var layoutWidth: CGFloat = 0
+    private var layoutSize: NSSize = .zero
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    init(rowCount: Int, activate: @escaping (NativeIntent) -> Void) {
+        self.activate = activate
+        captions = (0..<rowCount).map { _ in NSTextField(wrappingLabelWithString: "") }
+        super.init(
+            contentRect: .zero,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: true
+        )
+        isReleasedWhenClosed = false
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        hidesOnDeactivate = false
+        animationBehavior = .none
+        level = .popUpMenu
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        let background = NSVisualEffectView()
+        background.material = .toolTip
+        background.state = .active
+        background.wantsLayer = true
+        background.layer?.cornerRadius = 6
+        background.layer?.masksToBounds = true
+        for caption in captions {
+            caption.font = .toolTipsFont(ofSize: 0)
+            caption.isEditable = false
+            caption.isSelectable = false
+            background.addSubview(caption)
+        }
+        for link in links {
+            link.target = self
+            link.action = #selector(follow(_:))
+            background.addSubview(link)
+        }
+        contentView = background
+    }
+
+    @objc private func follow(_ link: StatusHoverLink) {
+        if isVisible && !link.isHidden && link.isEnabled {
+            activate(link.linkAction.intent)
+        }
+    }
+
+    func triggerLinkForTesting(_ action: HoverLinkAction) -> Bool {
+        guard let link = links.first(where: { $0.linkAction == action }),
+              !link.isHidden, link.isEnabled else { return false }
+        activate(link.linkAction.intent)
+        return true
+    }
+
+    func dismiss() {
+        for link in links { link.cancelMousePress() }
+        orderOut(nil)
+    }
+
+    func contains(_ point: NSPoint, below buttonFrame: NSRect) -> Bool {
+        let left = min(buttonFrame.minX, frame.minX)
+        let right = max(buttonFrame.maxX, frame.maxX)
+        let gap = NSRect(
+            x: left,
+            y: frame.maxY,
+            width: right - left,
+            height: max(0, buttonFrame.minY - frame.maxY)
+        )
+        return buttonFrame.contains(point) || gap.contains(point) || frame.contains(point)
+    }
+
+    func place(rows: [StatusHoverRow], below buttonFrame: NSRect, in visibleFrame: NSRect) -> Bool {
+        let inset = Self.inset
+        let maxWidth = min(340, visibleFrame.width - 2 * inset.width)
+        guard maxWidth > 4 else { return false }
+        if self.rows != rows || layoutWidth != maxWidth {
+            self.rows = rows
+            layoutWidth = maxWidth
+            layoutSize = layOutRows(maxWidth: maxWidth)
+        }
+        let width = layoutSize.width
+        let height = layoutSize.height
+        let top = min(buttonFrame.minY - 4, visibleFrame.maxY)
+        guard top - height >= visibleFrame.minY else { return false }
+        let x = min(max(buttonFrame.midX - width / 2, visibleFrame.minX), visibleFrame.maxX - width)
+        let placement = NSRect(x: x, y: top - height, width: width, height: height)
+        if frame != placement { setFrame(placement, display: false) }
+        return true
+    }
+
+    private func layOutRows(maxWidth: CGFloat) -> NSSize {
+        let inset = Self.inset
+        let font = NSFont.toolTipsFont(ofSize: 0)
+        for link in links {
+            let present = rows.contains { $0.linkAction == link.linkAction }
+            if !present { link.cancelMousePress() }
+            link.isHidden = !present
+            link.isEnabled = present
+        }
+        let measured = zip(rows, captions).map { row, caption in
+            let link = links.first { $0.linkAction == row.linkAction }
+            caption.stringValue = link == nil ? "• \(row.label) \(row.value)" : "• \(row.label)"
+            if let link {
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.alignment = link.linkAction == .showLog ? .right : .left
+                paragraph.lineBreakMode = link.linkAction == .showLog ? .byTruncatingHead : .byTruncatingTail
+                link.alignment = paragraph.alignment
+                link.cell?.lineBreakMode = paragraph.lineBreakMode
+                link.attributedTitle = NSAttributedString(string: row.value, attributes: [
+                    .font: font,
+                    .foregroundColor: NSColor.linkColor,
+                    .underlineStyle: NSUnderlineStyle.single.rawValue,
+                    .paragraphStyle: paragraph,
+                ])
+                link.setAccessibilityLabel("\(row.label) \(row.value)")
+                link.setAccessibilityHelp(row.path)
+                link.toolTip = row.path
+            }
+            return (
+                caption: caption,
+                captionWidth: ceil(caption.attributedStringValue.size().width) + 4,
+                link: link,
+                linkWidth: link.map { ceil($0.attributedTitle.size().width) + 4 } ?? 0
+            )
+        }
+        let width = min(maxWidth, measured.map { $0.captionWidth + $0.linkWidth }.max() ?? 0)
+        var y = inset.height
+        for row in measured.reversed() {
+            let captionWidth = row.link == nil ? width : min(width, row.captionWidth)
+            let size = row.caption.attributedStringValue.boundingRect(
+                with: NSSize(width: max(1, captionWidth - 4), height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading]
+            ).integral.size
+            let height = size.height + 3
+            row.caption.preferredMaxLayoutWidth = captionWidth
+            row.caption.frame = NSRect(x: inset.width, y: y, width: captionWidth, height: height)
+            if let link = row.link {
+                let linkWidth = min(row.linkWidth, width - captionWidth)
+                let x = link.linkAction == .showLog ? width - linkWidth : captionWidth
+                link.frame = NSRect(x: inset.width + x, y: y, width: linkWidth, height: height)
+            }
+            y += height
+        }
+        return NSSize(width: width + 2 * inset.width, height: y + inset.height)
+    }
+}
+
+@MainActor
+final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NSTextFieldDelegate {
+    private static let statusWidth = NSStatusItem.squareLength
+    private static let idleHoverPollInterval: TimeInterval = 0.25
+    private static let hoverPollInterval: TimeInterval = 0.06
+    private static let hoverDelay: TimeInterval = 0.65
+    private static let popoverWidth: CGFloat = 264
+    private static let popoverHeight: CGFloat = 276
+
+    let popover: NSPopover
+    let preview = NSImageView(frame: NSRect(x: 84, y: 152, width: 96, height: 96))
+    let statusLine = NSTextField(labelWithString: "")
+    let rateLabel = NSTextField(labelWithString: "Clicks per sec:")
+    let rateField = NSTextField(frame: NSRect(x: 132, y: 98, width: 78, height: 22))
+    let rateStepper = NSStepper(frame: NSRect(x: 214, y: 97, width: 19, height: 24))
+    let hotkeyButton = NSButton(frame: NSRect(x: 14, y: 60, width: 236, height: 28))
+    let accessibilityButton = NSButton(frame: NSRect(x: 12, y: 244, width: 96, height: 22))
+    let infoItem = NSButton(frame: NSRect(x: 232, y: 245, width: 20, height: 20))
+    let showLogItem = NSButton(frame: NSRect(x: 14, y: 24, width: 154, height: 24))
+    let quitItem = NSButton(frame: NSRect(x: 176, y: 24, width: 74, height: 24))
+    let versionLine = NSTextField(labelWithString: "")
+    let button: NSButton
+
+    private let item: NSStatusItem?
+    private let emit: (NativeIntent) -> Void
+    private let terminate: () -> Void
+    private let openURL: (URL) -> Bool
+    private let displaySurfaces: Bool
+    private let pressedMouseButtons: () -> Int
+    private let mouseLocation: () -> NSPoint
+    private let uptime: () -> TimeInterval
+    private let orderStatusHover: @MainActor (NSPanel) -> Void
+    private let scheduleHoverTimer: @MainActor (Timer) -> Void
+    private let images: [String: NSImage]
+
+    private var hasProjection = false
+    private var isCapturingHotkey = false
+    private var accessibilityInstalled = false
+    private var hoverTimer: Timer?
+    private var hoverStarted: TimeInterval?
+    private var hoverQuit = false
+    private var captureMonitor: Any?
+    private(set) var hoverPanel: StatusHoverPanel?
+    private(set) var hoverRows: [StatusHoverRow] = []
+    private(set) var menuAnchor: NSRect?
+    private(set) var logWindow: NSWindow?
+    private(set) var logTextView: NSTextView?
+
+    init(
+        assets: URL?,
+        displaySurfaces: Bool = true,
+        popover suppliedPopover: NSPopover? = nil,
+        makeStatusButton: ((CGFloat) -> (NSStatusItem?, NSButton?))? = nil,
+        openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
+        pressedMouseButtons: @escaping () -> Int = { NSEvent.pressedMouseButtons },
+        mouseLocation: @escaping () -> NSPoint = { NSEvent.mouseLocation },
+        uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        orderStatusHover: @escaping @MainActor (NSPanel) -> Void = { $0.orderFrontRegardless() },
+        scheduleHoverTimer: @escaping @MainActor (Timer) -> Void = { RunLoop.main.add($0, forMode: .common) },
+        emit: @escaping (NativeIntent) -> Void,
+        terminate: @escaping () -> Void
+    ) throws {
+        self.emit = emit
+        self.terminate = terminate
+        self.openURL = openURL
+        self.displaySurfaces = displaySurfaces
+        self.pressedMouseButtons = pressedMouseButtons
+        self.mouseLocation = mouseLocation
+        self.uptime = uptime
+        self.orderStatusHover = orderStatusHover
+        self.scheduleHoverTimer = scheduleHoverTimer
+        self.popover = suppliedPopover ?? NSPopover()
+
+        let factory = makeStatusButton ?? { width in
+            if displaySurfaces {
+                let item = NSStatusBar.system.statusItem(withLength: width)
+                return (item, item.button)
+            }
+            let thickness = NSStatusBar.system.thickness
+            let length = width == NSStatusItem.squareLength ? thickness : width
+            let button = NSButton(frame: NSRect(x: 0, y: 0, width: length, height: thickness))
+            button.isBordered = false
+            return (nil, button)
+        }
+        let (item, button) = factory(Self.statusWidth)
+        guard let button else {
+            if let item { NSStatusBar.system.removeStatusItem(item) }
+            emit(.rendererFailed)
+            throw MenuViewFailure.statusButtonUnavailable
+        }
+        self.item = item
+        self.button = button
+
+        var images: [String: NSImage] = [:]
+        for (name, logical) in [
+            ("menu-off", 24), ("menu-on", 24), ("menu-error", 24),
+            ("preview-off", 96), ("preview-on", 96), ("preview-error", 96),
+        ] {
+            let size = NSSize(width: CGFloat(logical), height: CGFloat(logical))
+            let image = NSImage(size: size)
+            for suffix in ["", "@2x"] {
+                guard let url = assets?.appendingPathComponent(name + suffix + ".png") else {
+                    emit(.rendererFailed)
+                    throw MenuViewFailure.assetsUnavailable
+                }
+                let data: Data
+                do {
+                    data = try Data(contentsOf: url)
+                } catch {
+                    emit(.rendererFailed)
+                    throw error
+                }
+                let pixels = suffix.isEmpty ? logical : logical * 2
+                guard let representation = NSBitmapImageRep(data: data),
+                      representation.pixelsWide == pixels,
+                      representation.pixelsHigh == pixels
+                else {
+                    emit(.rendererFailed)
+                    throw MenuViewFailure.assetsUnavailable
+                }
+                representation.size = size
+                image.addRepresentation(representation)
+            }
+            image.isTemplate = true
+            if image.representations.count == 2 { images[name] = image }
+        }
+        self.images = images
+        super.init()
+
+        let content = MenuContentView(frame: NSRect(x: 0, y: 0, width: Self.popoverWidth, height: Self.popoverHeight))
+        let controller = NSViewController()
+        controller.view = content
+        popover.contentViewController = controller
+        popover.contentSize = content.frame.size
+        popover.behavior = .transient
+        popover.animates = false
+        popover.delegate = self
+
+        preview.imageScaling = .scaleProportionallyDown
+        preview.setAccessibilityRole(.image)
+
+        statusLine.frame = NSRect(x: 14, y: 128, width: Self.popoverWidth - 28, height: 20)
+        statusLine.alignment = .center
+        statusLine.font = .systemFont(ofSize: 13, weight: .semibold)
+
+        rateLabel.frame = NSRect(x: 14, y: 100, width: 112, height: 18)
+        rateLabel.font = .systemFont(ofSize: 12, weight: .regular)
+        rateLabel.alignment = .right
+
+        rateField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        rateField.alignment = .right
+        rateField.isEditable = true
+        rateField.isSelectable = true
+        rateField.delegate = self
+        rateField.target = self
+        rateField.action = #selector(rateFieldCommitted)
+
+        rateStepper.minValue = 0.0
+        rateStepper.maxValue = 200.0
+        rateStepper.increment = 0.1
+        rateStepper.valueWraps = false
+        rateStepper.target = self
+        rateStepper.action = #selector(rateStepperChanged)
+
+        hotkeyButton.bezelStyle = .rounded
+        hotkeyButton.setButtonType(.momentaryPushIn)
+        hotkeyButton.target = self
+        hotkeyButton.action = #selector(hotkeyButtonPressed)
+
+        accessibilityButton.bezelStyle = .recessed
+        accessibilityButton.controlSize = .small
+        accessibilityButton.font = .systemFont(ofSize: 11, weight: .medium)
+        accessibilityButton.target = self
+        accessibilityButton.action = #selector(installAccessibilityPressed)
+
+        infoItem.isBordered = false
+        infoItem.imagePosition = .imageOnly
+        infoItem.imageScaling = .scaleProportionallyDown
+        guard let infoImage = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 15, weight: .bold)) else {
+            emit(.rendererFailed)
+            throw MenuViewFailure.assetsUnavailable
+        }
+        infoItem.image = infoImage
+        infoItem.contentTintColor = .systemBlue
+        infoItem.target = self
+        infoItem.action = #selector(showInfo)
+
+        showLogItem.bezelStyle = .rounded
+        showLogItem.keyEquivalent = "l"
+        showLogItem.target = self
+        showLogItem.action = #selector(showLog)
+
+        quitItem.bezelStyle = .rounded
+        quitItem.keyEquivalent = "q"
+        quitItem.target = self
+        quitItem.action = #selector(quit)
+
+        versionLine.frame = NSRect(x: 14, y: 4, width: Self.popoverWidth - 28, height: 12)
+        versionLine.font = .monospacedDigitSystemFont(ofSize: 9, weight: .regular)
+        versionLine.textColor = .secondaryLabelColor
+
+        for child in [
+            accessibilityButton, infoItem, preview, statusLine,
+            rateLabel, rateField, rateStepper, hotkeyButton,
+            showLogItem, quitItem, versionLine,
+        ] {
+            content.addSubview(child)
+        }
+
+        button.imagePosition = .imageOnly
+        button.imageScaling = .scaleProportionallyDown
+        button.target = self
+        button.action = #selector(statusIconClicked)
+        button.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        button.toolTip = nil
+        button.isEnabled = false
+
+        if images.count != 6 {
+            emit(.rendererFailed)
+        }
+    }
+
+    deinit {
+        if let captureMonitor { NSEvent.removeMonitor(captureMonitor) }
+        hoverTimer?.invalidate()
+    }
+
+    // MARK: - Status bar click (ALWAYS stops, NEVER starts)
+
+    @objc func statusIconClicked() {
+        hideStatusHover()
+        emit(.stopFromMenuBar)
+        guard hasProjection else { return }
+        if popover.isShown {
+            popover.performClose(nil)
+        } else {
+            openMenu()
+        }
+    }
+
+    private func openMenu() {
+        guard hasProjection else { return }
+        hideStatusHover()
+        emit(.queryAccessibility)
+        menuAnchor = button.bounds
+        if displaySurfaces {
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        }
+    }
+
+    func popoverWillClose(_ notification: Notification) {
+        if isCapturingHotkey {
+            stopCaptureMonitor()
+            emit(.clearHotkeyCapture)
+        }
+    }
+
+    // MARK: - Hover panel
+
+    private func setHoverCadence(_ interval: TimeInterval) {
+        guard displaySurfaces, !hoverQuit, hoverTimer?.timeInterval != interval else { return }
+        hoverTimer?.invalidate()
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pollStatusHover() }
+        }
+        timer.tolerance = interval / 10
+        hoverTimer = timer
+        scheduleHoverTimer(timer)
+    }
+
+    func suspendStatusHoverForQuit() {
+        hoverQuit = true
+        stopStatusHover()
+    }
+
+    func stopStatusHover() {
+        hoverTimer?.invalidate()
+        hoverTimer = nil
+        hideStatusHover()
+    }
+
+    private func hideStatusHover() {
+        hoverStarted = nil
+        if let hoverPanel, hoverPanel.isVisible { hoverPanel.dismiss() }
+        if hoverTimer != nil { setHoverCadence(Self.idleHoverPollInterval) }
+    }
+
+    func pollStatusHover() {
+        guard !popover.isShown, let window = button.window,
+              window.isVisible, !button.isHiddenOrHasHiddenAncestor else {
+            hideStatusHover()
+            return
+        }
+        let point = mouseLocation()
+        let frame = window.convertToScreen(button.convert(button.bounds, to: nil))
+        if let panel = hoverPanel, panel.isVisible {
+            guard panel.contains(point, below: frame) else {
+                hideStatusHover()
+                return
+            }
+        } else {
+            guard frame.contains(point), pressedMouseButtons() == 0 else {
+                hideStatusHover()
+                return
+            }
+            let now = uptime()
+            let started = hoverStarted ?? now
+            hoverStarted = started
+            setHoverCadence(Self.hoverPollInterval)
+            guard now - started >= Self.hoverDelay else { return }
+        }
+        let anchor = NSPoint(x: frame.midX, y: frame.midY)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor) }) else {
+            hideStatusHover()
+            return
+        }
+        presentHoverPanel(below: frame, in: screen.visibleFrame)
+    }
+
+    func presentHoverPanel(below buttonFrame: NSRect, in visibleFrame: NSRect) {
+        let panel = hoverPanel ?? StatusHoverPanel(rowCount: max(7, hoverRows.count)) { [weak self] intent in
+            guard let self else { return }
+            self.hideStatusHover()
+            self.emit(intent)
+        }
+        hoverPanel = panel
+        if panel.place(rows: hoverRows, below: buttonFrame, in: visibleFrame) {
+            if !panel.isVisible {
+                orderStatusHover(panel)
+                emit(.inspectAccessibility)
+            }
+        } else {
+            hideStatusHover()
+        }
+    }
+
+    // MARK: - Clicks per sec control
+
+    @objc func rateFieldCommitted() {
+        if isCapturingHotkey {
+            stopCaptureMonitor()
+            emit(.clearHotkeyCapture)
+        }
+        commitRateString(rateField.stringValue)
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        commitRateString(rateField.stringValue)
+    }
+
+    @objc func rateStepperChanged() {
+        if isCapturingHotkey {
+            stopCaptureMonitor()
+            emit(.clearHotkeyCapture)
+        }
+        let tenths = clampRateToTenths(rateStepper.doubleValue)
+        rateField.stringValue = formatTenths(tenths)
+        emit(.setClicksPerSecTenths(tenths: tenths))
+    }
+
+    func commitRateString(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Double(trimmed), value.isFinite else {
+            rateField.stringValue = formatTenths(clampRateToTenths(rateStepper.doubleValue))
+            return
+        }
+        let tenths = clampRateToTenths(value)
+        rateStepper.doubleValue = Double(tenths) / 10.0
+        rateField.stringValue = formatTenths(tenths)
+        emit(.setClicksPerSecTenths(tenths: tenths))
+    }
+
+    private func clampRateToTenths(_ value: Double) -> UInt32 {
+        let clamped = min(max(value, 0.0), 200.0)
+        return UInt32((clamped * 10.0).rounded())
+    }
+
+    private func formatTenths(_ tenths: UInt32) -> String {
+        "\(tenths / 10).\(tenths % 10)"
+    }
+
+    // MARK: - Hotkey capture control
+
+    @objc func hotkeyButtonPressed() {
+        if isCapturingHotkey {
+            stopCaptureMonitor()
+            emit(.clearHotkeyCapture)
+        } else {
+            emit(.beginHotkeyCapture)
+        }
+    }
+
+    private func startCaptureMonitor() {
+        guard captureMonitor == nil else { return }
+        captureMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.flagsChanged, .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self else { return event }
+                return self.handleCaptureEvent(event)
+            }
+        }
+    }
+
+    private func stopCaptureMonitor() {
+        if let captureMonitor {
+            NSEvent.removeMonitor(captureMonitor)
+            self.captureMonitor = nil
+        }
+    }
+
+    @discardableResult
+    func handleCaptureEvent(_ event: NSEvent) -> NSEvent? {
+        guard isCapturingHotkey else { return event }
+        switch event.type {
+        case .flagsChanged:
+            let flags = event.modifierFlags
+            emit(.updateHotkeyModifiers(
+                cmd: flags.contains(.command),
+                ctrl: flags.contains(.control),
+                shift: flags.contains(.shift),
+                opt: flags.contains(.option),
+                fnKey: flags.contains(.function)
+            ))
+            return nil
+        case .keyDown:
+            if event.keyCode == 53 {
+                stopCaptureMonitor()
+                emit(.clearHotkeyCapture)
+                return nil
+            }
+            let flags = event.modifierFlags
+            let label = Self.keyLabel(for: event.keyCode, characters: event.charactersIgnoringModifiers)
+            stopCaptureMonitor()
+            emit(.commitHotkeyCapture(
+                cmd: flags.contains(.command),
+                ctrl: flags.contains(.control),
+                shift: flags.contains(.shift),
+                opt: flags.contains(.option),
+                fnKey: flags.contains(.function),
+                keyCode: event.keyCode,
+                keyLabel: label
+            ))
+            return nil
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            let insideHotkeyButton: Bool
+            if let window = hotkeyButton.window, event.window === window {
+                let pt = hotkeyButton.convert(event.locationInWindow, from: nil)
+                insideHotkeyButton = hotkeyButton.bounds.contains(pt)
+            } else {
+                insideHotkeyButton = false
+            }
+            if !insideHotkeyButton {
+                stopCaptureMonitor()
+                emit(.clearHotkeyCapture)
+            }
+            return event
+        default:
+            return event
+        }
+    }
+
+    static func keyLabel(for keyCode: UInt16, characters: String?) -> String {
+        switch keyCode {
+        case 36: return "Return"
+        case 48: return "Tab"
+        case 49: return "Space"
+        case 51: return "Delete"
+        case 122: return "F1"
+        case 120: return "F2"
+        case 99: return "F3"
+        case 118: return "F4"
+        case 96: return "F5"
+        case 97: return "F6"
+        case 98: return "F7"
+        case 100: return "F8"
+        case 101: return "F9"
+        case 109: return "F10"
+        case 103: return "F11"
+        case 111: return "F12"
+        case 123: return "←"
+        case 124: return "→"
+        case 125: return "↓"
+        case 126: return "↑"
+        default:
+            if let raw = characters?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty,
+               !raw.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
+                return raw.uppercased()
+            }
+            return "Key\(keyCode)"
+        }
+    }
+
+    // MARK: - Other popover actions
+
+    @objc func installAccessibilityPressed() {
+        if isCapturingHotkey {
+            stopCaptureMonitor()
+            emit(.clearHotkeyCapture)
+        }
+        if !accessibilityInstalled {
+            emit(.installAccessibility)
+        }
+    }
+
+    @objc func showInfo() {
+        if isCapturingHotkey {
+            stopCaptureMonitor()
+            emit(.clearHotkeyCapture)
+        }
+        emit(.openInfo)
+    }
+
+    @objc func showLog() {
+        if isCapturingHotkey {
+            stopCaptureMonitor()
+            emit(.clearHotkeyCapture)
+        }
+        popover.performClose(nil)
+        emit(.showLog)
+    }
+
+    @objc func quit() {
+        suspendStatusHoverForQuit()
+        stopCaptureMonitor()
+        popover.performClose(nil)
+        emit(.quit)
+    }
+
+    // MARK: - Rust projection rendering
+
+    func render(text: [String: String], flags: [String: Bool]) {
+        if flags["terminate"] == true {
+            suspendStatusHoverForQuit()
+            stopCaptureMonitor()
+            hasProjection = false
+            hideLog()
+            terminate()
+            return
+        }
+        if let logVisible = flags["log_visible"] {
+            if logVisible {
+                guard let title = text["log_title"], let body = text["log_text"] ?? text["log_error"] else {
+                    emit(.rendererFailed)
+                    return
+                }
+                presentLog(title: title, body: body, notice: text["log_text"] == nil ? nil : text["log_error"])
+            } else {
+                hideLog()
+            }
+            return
+        }
+
+        guard let status = text["status"],
+              let asset = text["icon_asset"],
+              let previewAsset = text["preview_asset"],
+              let accessible = text["accessibility"],
+              let tooltip = text["tooltip"],
+              let version = text["version"],
+              let rateLabelText = text["rate_label"],
+              let rateValue = text["rate_value"],
+              let rateTenthsText = text["rate_tenths"],
+              let rateTenths = UInt32(rateTenthsText),
+              let rateTooltip = text["rate_tooltip"],
+              let hotkeyPrefix = text["hotkey_prefix"],
+              let hotkeyValue = text["hotkey_value"],
+              let accessibilityTitle = text["accessibility_title"],
+              let accessibilityHelp = text["accessibility_help"],
+              let infoLabel = text["info_label"],
+              let infoHelp = text["info_help"],
+              let infoUrl = text["info_url"],
+              let showLog = text["show_log"],
+              let quit = text["quit"],
+              let openMenu = text["open_menu"],
+              let hoverClickingLabel = text["hover_clicking_label"],
+              let hoverClickingValue = text["hover_clicking_value"],
+              let hoverAccessibilityLabel = text["hover_accessibility_label"],
+              let hoverAccessibilityValue = text["hover_accessibility_value"],
+              let hoverHotkeyLabel = text["hover_hotkey_label"],
+              let hoverHotkeyValue = text["hover_hotkey_value"],
+              let hoverRateLabel = text["hover_rate_label"],
+              let hoverRateValue = text["hover_rate_value"],
+              let hoverLogLabel = text["hover_log_label"],
+              let hoverVersionLabel = text["hover_version_label"],
+              let hoverSiteLabel = text["hover_site_label"],
+              let quitEnabled = flags["quit_enabled"],
+              let installed = flags["accessibility_installed"],
+              let capturing = flags["hotkey_capturing"],
+              let hotkeyItalic = flags["hotkey_italic"]
+        else {
+            emit(.rendererFailed)
+            return
+        }
+
+        guard let image = images[asset], let largeImage = images[previewAsset] else {
+            emit(.rendererFailed)
+            return
+        }
+
+        if button.image !== image { button.image = image }
+        if preview.image !== largeImage { preview.image = largeImage }
+
+        statusLine.stringValue = status
+        statusLine.toolTip = tooltip
+        versionLine.stringValue = version
+
+        rateLabel.stringValue = rateLabelText
+        rateLabel.toolTip = rateTooltip
+        if rateField.currentEditor() == nil {
+            rateField.stringValue = rateValue
+        }
+        rateField.toolTip = rateTooltip
+        rateStepper.doubleValue = Double(rateTenths) / 10.0
+        rateStepper.toolTip = rateTooltip
+
+        let attributedHotkey = NSMutableAttributedString(
+            string: hotkeyPrefix,
+            attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .regular)]
+        )
+        let valueFont: NSFont = hotkeyItalic
+            ? NSFontManager.shared.convert(NSFont.systemFont(ofSize: 12), toHaveTrait: .italicFontMask)
+            : NSFont.systemFont(ofSize: 12, weight: .semibold)
+        attributedHotkey.append(NSAttributedString(
+            string: hotkeyValue,
+            attributes: [
+                .font: valueFont,
+                .foregroundColor: hotkeyItalic ? NSColor.secondaryLabelColor : NSColor.labelColor,
+            ]
+        ))
+        hotkeyButton.attributedTitle = attributedHotkey
+        hotkeyButton.setAccessibilityLabel("\(hotkeyPrefix)\(hotkeyValue)")
+
+        isCapturingHotkey = capturing
+        if capturing {
+            startCaptureMonitor()
+        } else {
+            stopCaptureMonitor()
+        }
+
+        accessibilityInstalled = installed
+        accessibilityButton.title = accessibilityTitle
+        accessibilityButton.toolTip = accessibilityHelp
+        accessibilityButton.setAccessibilityLabel(accessibilityTitle)
+        accessibilityButton.setAccessibilityHelp(accessibilityHelp)
+        accessibilityButton.isEnabled = !installed
+        accessibilityButton.contentTintColor = installed ? .systemGreen : .systemBlue
+
+        infoItem.setAccessibilityLabel(infoLabel)
+        infoItem.setAccessibilityHelp(infoHelp)
+        infoItem.toolTip = infoHelp
+
+        showLogItem.title = showLog
+        quitItem.title = quit
+        quitItem.isEnabled = quitEnabled
+
+        hoverRows = [
+            StatusHoverRow(label: hoverClickingLabel, value: hoverClickingValue),
+            StatusHoverRow(
+                label: hoverAccessibilityLabel,
+                value: hoverAccessibilityValue,
+                linkAction: installed ? nil : .installAccessibility
+            ),
+            StatusHoverRow(label: hoverHotkeyLabel, value: hoverHotkeyValue),
+            StatusHoverRow(label: hoverRateLabel, value: hoverRateValue),
+            StatusHoverRow(
+                label: hoverLogLabel,
+                value: text["hover_log_value"] ?? showLog,
+                linkAction: .showLog,
+                path: text["hover_log_path"]
+            ),
+            StatusHoverRow(label: hoverVersionLabel, value: version),
+            StatusHoverRow(label: hoverSiteLabel, value: infoUrl, linkAction: .openInfo),
+        ]
+
+        hasProjection = true
+        button.isEnabled = true
+        button.setAccessibilityLabel(accessible)
+        button.setAccessibilityValue(status)
+        button.setAccessibilityHelp(tooltip)
+        button.setAccessibilityCustomActions([
+            NSAccessibilityCustomAction(name: openMenu, handler: { [weak self] in
+                guard let self else { return false }
+                self.statusIconClicked()
+                return true
+            }),
+        ])
+
+        if quitEnabled && hoverTimer == nil {
+            setHoverCadence(Self.idleHoverPollInterval)
+        } else if !quitEnabled {
+            stopStatusHover()
+        }
+
+        if flags["open_info"] == true {
+            guard infoUrl == "https://ai2ac.info", let url = URL(string: infoUrl) else {
+                emit(.infoFailed)
+                return
+            }
+            emit(openURL(url) ? .infoOpened : .infoFailed)
+        }
+    }
+
+    // MARK: - Read-only log window
+
+    private func hideLog() {
+        logWindow?.orderOut(nil)
+        logTextView?.string = ""
+    }
+
+    private func presentLog(title: String, body: String, notice: String?) {
+        if logWindow == nil {
+            let window = EscapeCloseWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),
+                styleMask: [.titled, .closable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.delegate = self
+            window.isReleasedWhenClosed = false
+            window.minSize = NSSize(width: 320, height: 180)
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 640, height: 420))
+            scroll.autoresizingMask = [.width, .height]
+            scroll.hasVerticalScroller = true
+            let view = NSTextView(frame: scroll.bounds)
+            view.isEditable = false
+            view.isSelectable = true
+            view.isRichText = false
+            view.isVerticallyResizable = true
+            view.autoresizingMask = [.width]
+            view.textContainer?.widthTracksTextView = true
+            view.layoutManager?.allowsNonContiguousLayout = true
+            view.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+            view.setAccessibilityLabel("Action log")
+            scroll.documentView = view
+            window.contentView = scroll
+            logWindow = window
+            logTextView = view
+        }
+        logWindow?.title = title
+        logWindow?.subtitle = notice ?? ""
+        logTextView?.string = body
+        let end = NSRange(location: (body as NSString).length, length: 0)
+        logTextView?.setSelectedRange(end)
+        logTextView?.scrollRangeToVisible(end)
+        if displaySurfaces {
+            if #available(macOS 14.0, *) {
+                NSApplication.shared.activate()
+            } else {
+                NSApplication.shared.activate(ignoringOtherApps: true)
+            }
+            logWindow?.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if sender === logWindow {
+            emit(.closeLog)
+            return false
+        }
+        return true
+    }
+}
+// end MenuBarController.swift

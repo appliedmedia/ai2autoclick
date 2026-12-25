@@ -1,0 +1,37 @@
+# milestone.py.yaml | Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Duplicate.
+schema_version: 2
+project: AI2AutoClick
+lifecycle: finite
+current_assignment: m001s001
+cycles:
+  - cycle: m001
+    kind: milestone
+    review_mode: triad
+    timings:
+      epoch_begin: 1798170706
+      epoch_end: null
+      durations_ms: {}
+    rows:
+      - id: m001s001
+        title: Convert baseline into AI2AutoClick workspace, macOS UI, MCP server, and xtask gates
+        plan: docs/plans/2026-12-24_plan_inProgress_AI2AutoClick_Orch.md
+        status: in_progress
+        assignment:
+          owner: Copilot
+          branch: convert-ai2autoclick
+        next_action: Run cargo xtask sanity, cargo xtask check, and cargo xtask build --profile release and verify clean status.
+        timings:
+          epoch_begin: 1798170706
+          epoch_end: null
+          durations_ms: {}
+      - id: m001s999
+        title: Close milestone m001 after triad review and main integration
+        plan: docs/plans/2026-12-24_plan_inProgress_AI2AutoClick_Orch.md
+        status: pending
+        depends_on: [m001s001]
+        next_action: Run independent ARCH/QUAL/PROC triad, apply fixes, integrate to main, and refresh code/README.md.
+        timings:
+          epoch_begin: null
+          epoch_end: null
+          durations_ms: {}
+# end milestone.py.yaml

@@ -24,17 +24,7 @@ cucumber = "0.21"
 futures = "0.3"
 
 [[test]]
-name = "assets"
-path = "tests/steps/assets.rs"
-harness = false
-
-[[test]]
-name = "build"
-path = "tests/steps/build.rs"
-harness = false
-
-[[test]]
-name = "check"
-path = "tests/steps/check.rs"
+name = "xtask"
+path = "tests/steps/xtask.rs"
 harness = false
 # end Cargo.toml

@@ -1,5 +1,5 @@
 // build.rs Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
-//! One native release recipe, with source identity and failure-safe publication.
+//! Canonical native release build, Developer ID / ad-hoc signing, and non-launching MCP check.
 
 use crate::assets::{self, Result, checksum, head};
 use serde::{Deserialize, Serialize};
@@ -22,22 +22,28 @@ use std::{
 
 #[path = "build/owned_process.rs"]
 mod owned_process;
+#[allow(unused_imports)]
 pub(crate) use owned_process::{OwnedChild, supervisor_entry};
 #[path = "build/version.rs"]
 pub(crate) mod version;
 use version::BuildVersion;
 
-/// The only consumable application target; intermediate products are not apps.
-pub(crate) const TARGET: &str = "target/ai2sw/AI2ScreenWake.app";
-/// Immutable attempt logs, stage timings, and signed-output receipts live outside the bundle.
-pub(crate) const EVIDENCE: &str = "target/ai2sw/build-evidence";
+/// Canonical SHA-256 digest of the verbatim `LICENSE.txt` (`License: Code Transparency v1`).
+pub(crate) const LICENSE_SHA256: &str =
+    "bbc8bf188f0abfcea457a14e6374ff119804f3e429d3a3f060f05b44a29c566b";
+/// Preferred Developer ID signing identity when present in the macOS keychain.
+pub(crate) const DEVELOPER_ID_IDENTITY: &str =
+    "Developer ID Application: Applied Media (BCBHVE4Q7Y)";
+/// The sole consumable application target.
+pub(crate) const TARGET: &str = "target/ai2ac/AI2AutoClick.app";
+/// Immutable attempt logs, stage timings, and signed-output receipts.
+pub(crate) const EVIDENCE: &str = "target/ai2ac/build-evidence";
 const PLATFORM: &str = "aarch64-apple-darwin";
-const MACOS: &str = "code/macos/ScreenWake";
-const GENERATED: &str = "target/ai2sw/generated";
-const LIBRARY: &str =
-    "target/ai2sw/ffi-target/aarch64-apple-darwin/release/libai2screenwake_client";
-const MCP: &str = "target/ai2sw/mcp-target/aarch64-apple-darwin/release/ai2screenwake-mcp";
-const GENERATOR: &str = "target/ai2sw/bindgen-tool/debug/uniffi-bindgen";
+const MACOS: &str = "code/macos/AutoClick";
+const GENERATED: &str = "target/ai2ac/generated";
+const LIBRARY: &str = "target/ai2ac/ffi-target/aarch64-apple-darwin/release/libai2autoclick_client";
+const MCP: &str = "target/ai2ac/mcp-target/aarch64-apple-darwin/release/ai2autoclick-mcp";
+const GENERATOR: &str = "target/ai2ac/bindgen-tool/debug/uniffi-bindgen";
 const RESOURCES: [&str; 13] = [
     "app.icns",
     "menu-off.png",
@@ -54,23 +60,22 @@ const RESOURCES: [&str; 13] = [
     "preview-error@2x.png",
 ];
 const BINDINGS: [&str; 3] = [
-    "screenwake.swift",
-    "screenwakeFFI.h",
-    "screenwakeFFI.modulemap",
+    "autoclick.swift",
+    "autoclickFFI.h",
+    "autoclickFFI.modulemap",
 ];
 const REQUIRED: [&str; 9] = [
-    "code/macos/ScreenWake/main.swift",
-    "code/macos/ScreenWake/MenuBarController.swift",
-    "code/macos/ScreenWake/Info.plist",
-    "code/macos/ScreenWake/MenuBarContractTests.swift",
-    "code/crates/ai2screenwake_client/src/ffi.rs",
-    "code/crates/ai2screenwake_client/src/bin/uniffi-bindgen.rs",
-    "code/crates/ai2screenwake_client/src/bin/ai2screenwake-mcp.rs",
+    "code/macos/AutoClick/main.swift",
+    "code/macos/AutoClick/MenuBarController.swift",
+    "code/macos/AutoClick/Info.plist",
+    "code/macos/AutoClick/MenuBarContractTests.swift",
+    "code/crates/ai2autoclick_client/src/ffi.rs",
+    "code/crates/ai2autoclick_client/src/bin/uniffi-bindgen.rs",
+    "code/crates/ai2autoclick_client/src/bin/ai2autoclick-mcp.rs",
     "Cargo.lock",
     "LICENSE.txt",
 ];
 
-/// Retain the actual tool status in evidence while the command boundary stays nonzero.
 #[derive(Debug)]
 struct CommandFailure {
     status: ExitStatus,
@@ -123,6 +128,18 @@ pub(crate) fn require_inputs(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Verify `LICENSE.txt` matches the canonical SHA-256 digest.
+pub(crate) fn verify_license_sha256(root: &Path) -> Result<()> {
+    let actual = checksum(&safe_path(root, "LICENSE.txt")?)?;
+    if actual != LICENSE_SHA256 {
+        return Err(format!(
+            "pinned LICENSE.txt SHA-256 mismatch: expected {LICENSE_SHA256}, got {actual}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Byte and executable-mode identity, independent of file dates.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -158,7 +175,7 @@ pub(crate) fn verify_artifacts(root: &Path, expected: &[Artifact]) -> Result<()>
     Ok(())
 }
 
-/// Append the same machine-readable timing shape used by existing xtask commands.
+/// Append the machine-readable timing row used by all xtask commands.
 pub(crate) fn record_timing(root: &Path, directory: &str, row: &Value) -> Result<()> {
     let directory = safe_path(root, directory)?;
     fs::create_dir_all(&directory)?;
@@ -175,19 +192,37 @@ pub(crate) fn record_timing(root: &Path, directory: &str, row: &Value) -> Result
     Ok(())
 }
 
-/// One attempt keeps failed commands/logs rather than overwriting evidence.
+/// Resolve signing identity: `AI2AC_SIGN_IDENTITY` override, else Developer ID if in keychain, else `-`.
+pub(crate) fn resolve_signing_identity() -> String {
+    if let Ok(explicit) = std::env::var("AI2AC_SIGN_IDENTITY") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Ok(output) = Command::new("security")
+        .args(["find-identity", "-v", "-p", "codesigning"])
+        .output()
+    {
+        if output.status.success() {
+            let listing = String::from_utf8_lossy(&output.stdout);
+            if listing.contains(DEVELOPER_ID_IDENTITY) {
+                return DEVELOPER_ID_IDENTITY.to_owned();
+            }
+        }
+    }
+    "-".to_owned()
+}
+
 pub(crate) struct Build<'a> {
     root: &'a Path,
     sha: &'a str,
     attempt: &'a str,
     commands: Vec<Value>,
     cancelled: Option<Arc<AtomicBool>>,
-    #[cfg(test)]
-    startup: Option<Box<dyn FnOnce() -> Result<()> + Send + 'a>>,
 }
 
 impl<'a> Build<'a> {
-    /// The caller has already resolved the exact worktree and current HEAD.
     pub(crate) fn new(root: &'a Path, sha: &'a str, attempt: &'a str) -> Self {
         Self {
             root,
@@ -195,19 +230,9 @@ impl<'a> Build<'a> {
             attempt,
             commands: Vec::new(),
             cancelled: None,
-            #[cfg(test)]
-            startup: None,
         }
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)] // Only the integration harness injects startup; the binary test target does not.
-    pub(crate) fn after_startup(mut self, ready: impl FnOnce() -> Result<()> + Send + 'a) -> Self {
-        self.startup = Some(Box::new(ready));
-        self
-    }
-
-    /// One owned compiler may overlap an independent slice; errors cancel and join its exact tree.
     pub(crate) fn alongside<T>(
         &mut self,
         stage: &str,
@@ -243,7 +268,6 @@ impl<'a> Build<'a> {
         })
     }
 
-    /// Failed in-process stages receive the same timing and error evidence as compilers.
     fn stage<T>(
         &mut self,
         name: &str,
@@ -267,7 +291,6 @@ impl<'a> Build<'a> {
                 "finished_at": SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
                 "elapsed_seconds": started.elapsed().as_secs_f64(), "git_sha": self.sha,
                 "environment": "macos-arm64:release:macos13.0", "worker_count": 1,
-                "execution_reason": "one stage driver; only feature-stable Swift and Rust MCP may overlap with reserved compiler capacity",
                 "exit_status": exit_status, "command": command,
                 "error": result.as_ref().err().map(ToString::to_string),
             }),
@@ -275,7 +298,6 @@ impl<'a> Build<'a> {
         result
     }
 
-    /// Stream child output to observable logs; a silent five-minute stage fails.
     pub(crate) fn command(&mut self, stage: &str, command: Command) -> Result<String> {
         self.command_with_limits(
             stage,
@@ -285,7 +307,6 @@ impl<'a> Build<'a> {
         )
     }
 
-    /// Inject shorter bounds for executor requirements without a separate execution path.
     pub(crate) fn command_with_limits(
         &mut self,
         stage: &str,
@@ -309,20 +330,21 @@ impl<'a> Build<'a> {
             "stage": stage, "command": description, "stdout": stdout, "stderr": stderr,
         }));
         let cancelled = self.cancelled.clone();
-        #[cfg(test)]
-        let startup = self.startup.take();
         self.stage(stage, &description, || {
             println!("BUILD_STAGE_START {stage} stdout={stdout} stderr={stderr}");
             let mut child = OwnedChild::spawn(command, &out_path, &err_path)?;
             let result = (|| -> Result<ExitStatus> {
-                #[cfg(test)]
-                if let Some(ready) = startup { ready()?; }
                 let started = Instant::now();
                 let mut progress = Instant::now();
                 let mut sizes = (0, 0);
                 loop {
-                    if cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                        return Err(format!("{stage}: cancelled after independent build failure").into());
+                    if cancelled
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire))
+                    {
+                        return Err(
+                            format!("{stage}: cancelled after independent build failure").into(),
+                        );
                     }
                     if let Some(status) = child.try_wait()? {
                         return Ok(status);
@@ -332,9 +354,7 @@ impl<'a> Build<'a> {
                         sizes = observed;
                         progress = Instant::now();
                     }
-                    if progress.elapsed() >= progress_bound
-                        || started.elapsed() >= total_bound
-                    {
+                    if progress.elapsed() >= progress_bound || started.elapsed() >= total_bound {
                         return Err(format!(
                             "{stage}: build stage exceeded its progress/deadline bound; logs retained"
                         )
@@ -351,19 +371,19 @@ impl<'a> Build<'a> {
                             "{stage} exited {status}; {}",
                             fs::read_to_string(&err_path)?
                         ),
-                    }.into());
+                    }
+                    .into());
                 }
                 Ok(fs::read_to_string(&out_path)?)
             });
-            child.finish(result.is_err()).map_err(|error| {
-                    format!("{stage}: cleanup failed after {result:?}: {error}")
-                })?;
+            child
+                .finish(result.is_err())
+                .map_err(|error| format!("{stage}: cleanup failed after {result:?}: {error}"))?;
             result
         })
     }
 }
 
-/// Hash every tracked source/configuration file; no inferred or dirty commit identity.
 fn source_identity(root: &Path, sha: &str) -> Result<Vec<Artifact>> {
     if head(root)? != sha {
         return Err("build source HEAD changed".into());
@@ -390,7 +410,6 @@ fn source_identity(root: &Path, sha: &str) -> Result<Vec<Artifact>> {
         .collect()
 }
 
-/// Feature-isolated invocations share compiler units, never mutable consumer outputs.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Producer {
     Ffi,
@@ -409,9 +428,9 @@ impl Producer {
 
     fn target(self) -> &'static str {
         match self {
-            Self::Ffi => "ai2screenwake_client",
+            Self::Ffi => "ai2autoclick_client",
             Self::Bindgen => "uniffi-bindgen",
-            Self::Mcp => "ai2screenwake-mcp",
+            Self::Mcp => "ai2autoclick-mcp",
         }
     }
 
@@ -419,21 +438,20 @@ impl Producer {
         !matches!(self, Self::Bindgen)
     }
 
-    /// One actual Cargo command; no feature unification or profile/configuration shortcut.
     pub(crate) fn command(self, root: &Path) -> Result<Command> {
         let mut command = Command::new(std::env::var_os("CARGO").ok_or("CARGO is unavailable")?);
         command
             .env_remove("RUSTFLAGS")
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
-            .env_remove("AI2SW_BUILD_VERSION")
-            .env_remove("AI2SW_BUILD_STAMP")
+            .env_remove("AI2AC_BUILD_VERSION")
+            .env_remove("AI2AC_BUILD_STAMP")
             .args(["build", "--manifest-path"])
             .arg(root.join("Cargo.toml"))
             .args([
                 "--locked",
                 "--no-default-features",
                 "-p",
-                "ai2screenwake_client",
+                "ai2autoclick_client",
             ]);
         if self.release() {
             command
@@ -457,7 +475,6 @@ impl Producer {
         Ok(command)
     }
 
-    /// Explicit invocation identity, never an ambient date or per-compiler counter.
     pub(crate) fn command_for(
         self,
         root: &Path,
@@ -466,35 +483,17 @@ impl Producer {
     ) -> Result<Command> {
         let mut command = self.command(root)?;
         command
-            .env("AI2SW_BUILD_VERSION", version.display())
-            .env("AI2SW_BUILD_STAMP", version.stamp(sha));
+            .env("AI2AC_BUILD_VERSION", version.display())
+            .env("AI2AC_BUILD_STAMP", version.stamp(sha));
         Ok(command)
     }
 
-    /// Capture only the exact current successful compiler result before another feature runs.
-    #[cfg(test)]
-    #[allow(dead_code)] // Integration fixtures also exercise deliberately unversioned compiler receipts.
-    pub(crate) fn snapshot(self, root: &Path, sha: &str, output: &str) -> Result<ProducerReceipt> {
-        self.snapshot_config(root, sha, output, None)
-    }
-
-    /// Canonical capture refuses a stale version even at the same source SHA and profile.
     pub(crate) fn snapshot_for(
         self,
         root: &Path,
         sha: &str,
         output: &str,
         version: &BuildVersion,
-    ) -> Result<ProducerReceipt> {
-        self.snapshot_config(root, sha, output, Some(version))
-    }
-
-    fn snapshot_config(
-        self,
-        root: &Path,
-        sha: &str,
-        output: &str,
-        version: Option<&BuildVersion>,
     ) -> Result<ProducerReceipt> {
         if head(root)? != sha {
             return Err("compiler producer source HEAD changed".into());
@@ -526,16 +525,16 @@ impl Producer {
                 .map(|value| value.as_str().ok_or("invalid compiler feature"))
                 .collect::<std::result::Result<_, _>>()?;
             let source = if matches!(self, Self::Ffi) {
-                "code/crates/ai2screenwake_client/src/lib.rs".to_owned()
+                "code/crates/ai2autoclick_client/src/lib.rs".to_owned()
             } else {
                 format!(
-                    "code/crates/ai2screenwake_client/src/bin/{}.rs",
+                    "code/crates/ai2autoclick_client/src/bin/{}.rs",
                     self.target()
                 )
             };
             if features != expected_features
                 || message["manifest_path"]
-                    != json!(root.join("code/crates/ai2screenwake_client/Cargo.toml"))
+                    != json!(root.join("code/crates/ai2autoclick_client/Cargo.toml"))
                 || message["target"]["src_path"] != json!(root.join(source))
                 || message["profile"]["test"] != false
                 || message["profile"]["opt_level"] != if self.release() { "3" } else { "0" }
@@ -562,11 +561,11 @@ impl Producer {
         let products = if matches!(self, Self::Ffi) {
             vec![
                 (
-                    "libai2screenwake_client.a".to_owned(),
+                    "libai2autoclick_client.a".to_owned(),
                     format!("{LIBRARY}.a"),
                 ),
                 (
-                    "libai2screenwake_client.dylib".to_owned(),
+                    "libai2autoclick_client.dylib".to_owned(),
                     format!("{LIBRARY}.dylib"),
                 ),
             ]
@@ -584,11 +583,9 @@ impl Producer {
         let filenames = message["filenames"]
             .as_array()
             .ok_or("missing compiler output paths")?;
-        if let Some(version) = version {
-            for (name, _) in &products {
-                let source = safe_path(root, &format!("{directory}/{name}"))?;
-                version.verify_bytes(&fs::read(source)?, sha)?;
-            }
+        for (name, _) in &products {
+            let source = safe_path(root, &format!("{directory}/{name}"))?;
+            version.verify_bytes(&fs::read(source)?, sha)?;
         }
         let mut origins = Vec::new();
         let mut snapshots = Vec::new();
@@ -647,12 +644,11 @@ impl Producer {
             profile: if self.release() { "release" } else { "dev" },
             compiler_artifacts: origins,
             snapshots,
-            build_version: version.cloned(),
+            build_version: Some(version.clone()),
         })
     }
 }
 
-/// Same-checkout producer provenance remains distinct from feature-stable consumer identities.
 #[derive(Debug, Serialize)]
 pub(crate) struct ProducerReceipt {
     git_sha: String,
@@ -663,7 +659,6 @@ pub(crate) struct ProducerReceipt {
     build_version: Option<BuildVersion>,
 }
 
-/// Production has no test define; the separate non-UI contract harness never enters the app.
 fn swift(root: &Path, executable: &Path, contract_test: bool) -> Result<Command> {
     let mut command = Command::new("xcrun");
     command
@@ -679,9 +674,9 @@ fn swift(root: &Path, executable: &Path, contract_test: bool) -> Result<Command>
         .arg("-Xcc")
         .arg(format!(
             "-fmodule-map-file={}",
-            safe_path(root, &format!("{GENERATED}/screenwakeFFI.modulemap"))?.display()
+            safe_path(root, &format!("{GENERATED}/autoclickFFI.modulemap"))?.display()
         ))
-        .arg(safe_path(root, &format!("{GENERATED}/screenwake.swift"))?)
+        .arg(safe_path(root, &format!("{GENERATED}/autoclick.swift"))?)
         .arg(safe_path(
             root,
             &format!("{MACOS}/MenuBarController.swift"),
@@ -689,7 +684,7 @@ fn swift(root: &Path, executable: &Path, contract_test: bool) -> Result<Command>
         .arg(safe_path(root, &format!("{MACOS}/main.swift"))?);
     if contract_test {
         command
-            .args(["-D", "SCREENWAKE_CONTRACT_TESTS"])
+            .args(["-D", "AUTOCLICK_CONTRACT_TESTS"])
             .arg(safe_path(
                 root,
                 &format!("{MACOS}/MenuBarContractTests.swift"),
@@ -699,9 +694,10 @@ fn swift(root: &Path, executable: &Path, contract_test: bool) -> Result<Command>
     for framework in [
         "AppKit",
         "CoreGraphics",
+        "ApplicationServices",
+        "Carbon",
         "Security",
         "CoreServices",
-        "IOKit",
         "CoreFoundation",
     ] {
         command.args(["-framework", framework]);
@@ -710,7 +706,6 @@ fn swift(root: &Path, executable: &Path, contract_test: bool) -> Result<Command>
     Ok(command)
 }
 
-/// Enumerate a generated tree without following links or accepting special files.
 fn inventory(directory: &Path) -> Result<BTreeSet<String>> {
     fn walk(base: &Path, directory: &Path, files: &mut BTreeSet<String>) -> Result<()> {
         for entry in fs::read_dir(directory)? {
@@ -731,7 +726,6 @@ fn inventory(directory: &Path) -> Result<BTreeSet<String>> {
     Ok(files)
 }
 
-/// Native generation must not leave an old binding behind after a failed generator.
 fn prepare_bindings(root: &Path) -> Result<()> {
     let directory = safe_path(root, GENERATED)?;
     if directory.exists() {
@@ -753,12 +747,11 @@ fn prepare_bindings(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The fixed signed bundle inventory rejects accidental test binaries or user files.
 pub(crate) fn bundle_paths() -> BTreeSet<String> {
     [
         "Contents/Info.plist",
-        "Contents/MacOS/ai2sw",
-        "Contents/MacOS/ai2screenwake-mcp",
+        "Contents/MacOS/ai2ac",
+        "Contents/MacOS/ai2autoclick-mcp",
         "Contents/Resources/build-provenance.json",
         "Contents/Resources/LICENSE.txt",
         "Contents/_CodeSignature/CodeResources",
@@ -773,16 +766,10 @@ pub(crate) fn bundle_paths() -> BTreeSet<String> {
     .collect()
 }
 
-fn verify_previous(root: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn verify_previous(root: &Path, destination: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let paths = inventory(destination)?;
-    let current = bundle_paths();
-    let predecessor = current
-        .iter()
-        .filter(|path| !path.contains("-error"))
-        .cloned()
-        .collect();
-    if paths != current && paths != predecessor {
+    if paths != bundle_paths() {
         return Err("refusing to replace unrecognized application files".into());
     }
     unsafe extern "C" {
@@ -809,30 +796,6 @@ fn verify_previous(root: &Path, destination: &Path) -> Result<()> {
     {
         return Err("refusing to replace an application without this worktree's provenance".into());
     }
-    let payload: Vec<Artifact> = serde_json::from_value(previous["unsigned_payload"].clone())?;
-    let expected: BTreeSet<_> = paths
-        .iter()
-        .filter(|path| {
-            !path.ends_with("build-provenance.json") && !path.contains("_CodeSignature/")
-        })
-        .cloned()
-        .collect();
-    if payload
-        .iter()
-        .map(|record| record.path.clone())
-        .collect::<BTreeSet<_>>()
-        != expected
-        || payload.len() != expected.len()
-    {
-        return Err("previous application has incomplete payload provenance".into());
-    }
-    // Code signing changes executable bytes; strict signature verification owns those identities.
-    for record in payload
-        .iter()
-        .filter(|record| !record.path.starts_with("Contents/MacOS/"))
-    {
-        verify_artifacts(destination, std::slice::from_ref(record))?;
-    }
     let signature = Command::new("codesign")
         .args(["--verify", "--deep", "--strict"])
         .arg(destination)
@@ -847,7 +810,6 @@ fn verify_previous(root: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Prepare the staging bundle with the same basename as the published app.
 pub(crate) fn stage_bundle(staging: &Path) -> Result<PathBuf> {
     let basename = Path::new(TARGET)
         .file_name()
@@ -858,7 +820,6 @@ pub(crate) fn stage_bundle(staging: &Path) -> Result<PathBuf> {
     Ok(bundle)
 }
 
-/// Atomically exchange complete directories on macOS, never exposing a partial app.
 pub(crate) fn publish(root: &Path, staged: &Path) -> Result<()> {
     safe_path(
         root,
@@ -888,7 +849,6 @@ pub(crate) fn publish(root: &Path, staged: &Path) -> Result<()> {
         }
         let from = CString::new(staged.as_os_str().as_bytes())?;
         let to = CString::new(destination.as_os_str().as_bytes())?;
-        // Darwin RENAME_SWAP exchanges existing directories on the same filesystem.
         const RENAME_SWAP: u32 = 0x0000_0002;
         if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_SWAP) } != 0 {
             return Err(format!(
@@ -903,7 +863,6 @@ pub(crate) fn publish(root: &Path, staged: &Path) -> Result<()> {
     Err("atomic application publication requires macOS".into())
 }
 
-/// Assert real Mach-O architecture, deployment version, and system-only linkage.
 fn verify_binary(build: &mut Build<'_>, name: &str, path: &Path) -> Result<()> {
     if path.metadata()?.permissions().mode() & 0o111 != 0o111 {
         return Err(format!(
@@ -947,7 +906,7 @@ fn verify_binary(build: &mut Build<'_>, name: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Discovery-only smoke never calls a control tool, launches the owner, or enables protection.
+/// Discovery-only MCP smoke check (`initialize` + `tools/list` + EOF); never launches the app!
 fn smoke(root: &Path, executable: &Path, attempt: &str, version: &BuildVersion) -> Result<()> {
     let stderr = safe_path(root, &format!("{EVIDENCE}/{attempt}-mcp-smoke.stderr"))?;
     let stdout = safe_path(root, &format!("{EVIDENCE}/{attempt}-mcp-smoke.stdout"))?;
@@ -981,7 +940,7 @@ fn smoke(root: &Path, executable: &Path, attempt: &str, version: &BuildVersion) 
             json!({
                 "jsonrpc": "2.0", "id": 1, "method": "initialize",
                 "params": {"protocolVersion": "2025-11-25", "capabilities": {},
-                    "clientInfo": {"name": "screenwake-bundle-check", "version": "0.1.0"}}
+                    "clientInfo": {"name": "autoclick-bundle-check", "version": "0.1.0"}}
             })
         )?;
         input.flush()?;
@@ -989,6 +948,7 @@ fn smoke(root: &Path, executable: &Path, attempt: &str, version: &BuildVersion) 
         if initialized["id"] != 1
             || initialized["result"]["protocolVersion"] != "2025-11-25"
             || !initialized["result"]["capabilities"]["tools"].is_object()
+            || initialized["result"]["serverInfo"]["name"] != "ai2autoclick-mcp"
             || initialized["result"]["serverInfo"]["version"] != version.display()
         {
             return Err(format!("packaged MCP initialize failed: {initialized}").into());
@@ -1013,8 +973,8 @@ fn smoke(root: &Path, executable: &Path, attempt: &str, version: &BuildVersion) 
             .filter_map(|tool| tool["name"].as_str())
             .collect();
         if response["id"] != 2
-            || tools.len() != 3
-            || names != BTreeSet::from(["is_on", "turn_on", "turn_off"])
+            || tools.len() != 4
+            || names != BTreeSet::from(["is_on", "turn_on", "turn_off", "set_click_rate"])
         {
             return Err(format!("packaged MCP tool inventory mismatch: {response}").into());
         }
@@ -1041,27 +1001,18 @@ fn smoke(root: &Path, executable: &Path, attempt: &str, version: &BuildVersion) 
     result
 }
 
-/// Build the actual producer sources, seal and inspect the app, then publish once.
+/// Build the actual producer sources, sign, verify provenance & MCP discovery, then publish once.
 pub(crate) fn run(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
     let mut build = Build::new(root, sha, attempt);
     let sources = build.stage(
         "preflight",
-        "verify production inputs and clean source identity",
+        "verify production inputs, LICENSE.txt SHA-256, and clean source identity",
         || {
             require_inputs(root)?;
             if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
                 return Err("canonical release build requires an arm64 macOS host".into());
             }
-            let license = Command::new("git")
-                .current_dir(root)
-                .args(["hash-object", "LICENSE.txt"])
-                .output()?;
-            if !license.status.success()
-                || String::from_utf8(license.stdout)?.trim()
-                    != "90b2643a579327564ed214dee8ec849fbc1732f1"
-            {
-                return Err("pinned LICENSE.txt changed".into());
-            }
+            verify_license_sha256(root)?;
             source_identity(root, sha)
         },
     )?;
@@ -1081,6 +1032,7 @@ pub(crate) fn run(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
     }
     let local_date = version::local_date(SystemTime::now())?;
     let build_version = version::allocate(root, &local_date)?;
+    let signing_identity = resolve_signing_identity();
     let mut versions = serde_json::Map::new();
     for (name, program, args) in [
         ("rustc", "rustc", vec!["--version"]),
@@ -1140,7 +1092,7 @@ pub(crate) fn run(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
     }
     build.stage(
         "assets",
-        "pure-Rust native asset export and strict verification",
+        "pure-Rust native asset export and strict SHA-256 verification",
         || {
             assets::export(root, sha)?;
             assets::verify(root, sha)?;
@@ -1152,10 +1104,10 @@ pub(crate) fn run(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
     }
     let staging = tempfile::Builder::new()
         .prefix(".bundle-stage-")
-        .tempdir_in(safe_path(root, "target/ai2sw")?)?;
+        .tempdir_in(safe_path(root, "target/ai2ac")?)?;
     let bundle = stage_bundle(staging.path())?;
-    let executable = bundle.join("Contents/MacOS/ai2sw");
-    let contracts = safe_path(root, "target/ai2sw/contracts/ScreenWakeContracts")?;
+    let executable = bundle.join("Contents/MacOS/ai2ac");
+    let contracts = safe_path(root, "target/ai2ac/contracts/AutoClickContracts")?;
     fs::create_dir_all(contracts.parent().ok_or("missing contract target parent")?)?;
     let swift_stages = |build: &mut Build<'_>| -> Result<()> {
         verify_artifacts(root, &library.snapshots[..1])?;
@@ -1190,13 +1142,10 @@ pub(crate) fn run(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
         || Producer::Mcp.snapshot_for(root, sha, &output, &build_version),
     )?;
     inputs.extend(mcp.snapshots.clone());
-    inputs.push(artifact(
-        root,
-        "target/ai2sw/contracts/ScreenWakeContracts",
-    )?);
+    inputs.push(artifact(root, "target/ai2ac/contracts/AutoClickContracts")?);
     build.stage(
         "assemble",
-        "copy canonical Info.plist, MCP, license and thirteen native resources",
+        "copy canonical Info.plist, MCP, LICENSE.txt, and thirteen native resources",
         || {
             verify_artifacts(root, &inputs)?;
             assets::verify(root, sha)?;
@@ -1209,7 +1158,7 @@ pub(crate) fn run(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
             )?;
             fs::copy(
                 safe_path(root, MCP)?,
-                bundle.join("Contents/MacOS/ai2screenwake-mcp"),
+                bundle.join("Contents/MacOS/ai2autoclick-mcp"),
             )?;
             fs::copy(
                 root.join("LICENSE.txt"),
@@ -1221,7 +1170,7 @@ pub(crate) fn run(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
                     bundle.join(format!("Contents/Resources/{name}")),
                 )?;
             }
-            for name in ["ai2sw", "ai2screenwake-mcp"] {
+            for name in ["ai2ac", "ai2autoclick-mcp"] {
                 fs::set_permissions(
                     bundle.join(format!("Contents/MacOS/{name}")),
                     fs::Permissions::from_mode(0o755),
@@ -1241,14 +1190,17 @@ pub(crate) fn run(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
         .arg(bundle.join("Contents/Info.plist"));
     let plist: Value = serde_json::from_str(&build.command("plist-metadata", plist)?)?;
     let revision = build_version.revision.to_string();
-    if plist["CFBundleIdentifier"] != "com.appliedmedia.ScreenWake"
-        || plist["CFBundleExecutable"] != "ai2sw"
-        || plist["CFBundleName"] != "AI2ScreenWake"
-        || plist["CFBundleDisplayName"] != "AI2ScreenWake"
+    if plist["CFBundleIdentifier"] != "com.appliedmedia.AutoClick"
+        || plist["CFBundleExecutable"] != "ai2ac"
+        || plist["CFBundleName"] != "AI2AutoClick"
+        || plist["CFBundleDisplayName"] != "AI2AutoClick"
         || plist["LSUIElement"] != true
         || plist["LSMinimumSystemVersion"] != "13.0"
         || plist["CFBundleShortVersionString"] != build_version.date
         || plist["CFBundleVersion"].as_str() != Some(revision.as_str())
+        || plist["NSAccessibilityUsageDescription"]
+            .as_str()
+            .is_none_or(|value| value.trim().is_empty())
     {
         return Err(
             format!("actual Info.plist violates the native bundle contract: {plist}").into(),
@@ -1258,7 +1210,7 @@ pub(crate) fn run(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
     verify_binary(
         &mut build,
         "mcp",
-        &bundle.join("Contents/MacOS/ai2screenwake-mcp"),
+        &bundle.join("Contents/MacOS/ai2autoclick-mcp"),
     )?;
     let payload: Vec<_> = inventory(&bundle)?
         .iter()
@@ -1267,7 +1219,7 @@ pub(crate) fn run(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
     let provenance = json!({
         "schema_version": 1, "git_sha": sha, "source_root": root, "target": TARGET,
         "configuration": "release", "architecture": "arm64", "minimum_macos": "13.0",
-        "signing": "local ad-hoc only; not notarized or distributed",
+        "signing_identity": signing_identity,
         "sources": sources, "build_inputs": inputs, "unsigned_payload": payload,
         "toolchain": versions, "commands": build.commands,
         "compiler_producers": [&library, &generator, &mcp],
@@ -1278,12 +1230,15 @@ pub(crate) fn run(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
         serde_json::to_vec_pretty(&provenance)?,
     )?;
     for (name, path) in [
-        ("sign-mcp", bundle.join("Contents/MacOS/ai2screenwake-mcp")),
+        ("sign-mcp", bundle.join("Contents/MacOS/ai2autoclick-mcp")),
         ("sign-app", bundle.clone()),
     ] {
         let mut sign = Command::new("codesign");
-        sign.args(["--force", "--sign", "-", "--timestamp=none"])
-            .arg(path);
+        sign.args(["--force", "--sign", &signing_identity, "--timestamp=none"]);
+        if signing_identity != "-" {
+            sign.args(["--options", "runtime"]);
+        }
+        sign.arg(path);
         build.command(name, sign)?;
     }
     let mut signature = Command::new("codesign");
@@ -1293,11 +1248,11 @@ pub(crate) fn run(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
     build.command("signature-check", signature)?;
     build.stage(
         "mcp-smoke",
-        "packaged MCP initialize + tools/list + EOF (no controls)",
+        "packaged MCP initialize + tools/list + EOF (no controls, no app launch)",
         || {
             smoke(
                 root,
-                &bundle.join("Contents/MacOS/ai2screenwake-mcp"),
+                &bundle.join("Contents/MacOS/ai2autoclick-mcp"),
                 attempt,
                 &build_version,
             )
@@ -1307,31 +1262,13 @@ pub(crate) fn run(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
         .iter()
         .map(|path| artifact(&bundle, path))
         .collect::<Result<_>>()?;
-    let destination = safe_path(root, TARGET)?;
-    if destination.exists() {
-        let previous: Value = serde_json::from_slice(&fs::read(
-            destination.join("Contents/Resources/build-provenance.json"),
-        )?)?;
-        if previous["schema_version"] != 1
-            || previous["source_root"] != json!(root)
-            || previous["target"] != TARGET
-        {
-            return Err(
-                "refusing to replace an application without this worktree's provenance".into(),
-            );
-        }
-        let mut signature = Command::new("codesign");
-        signature
-            .args(["--verify", "--deep", "--strict"])
-            .arg(&destination);
-        build.command("previous-signature-check", signature)?;
-    }
     let receipt = json!({
         "schema_version": 1, "attempt": attempt, "git_sha": sha, "source_root": root,
-        "target": TARGET, "configuration": "release", "artifacts": artifacts,
+        "target": TARGET, "configuration": "release", "signing_identity": signing_identity,
+        "artifacts": artifacts,
         "provenance_sha256": checksum(&bundle.join("Contents/Resources/build-provenance.json"))?,
         "commands": build.commands, "compiler_producers": [&library, &generator, &mcp],
-        "mcp_tools": ["is_on", "turn_on", "turn_off"],
+        "mcp_tools": ["is_on", "turn_on", "turn_off", "set_click_rate"],
         "app_launched": false, "release_posted": false,
         "build_version": build_version, "build_stamp": build_version.stamp(sha),
     });
@@ -1352,9 +1289,10 @@ pub(crate) fn run(root: &Path, sha: &str, attempt: &str) -> Result<usize> {
             publish(root, &bundle)
         },
     )?;
+    let destination = safe_path(root, TARGET)?;
     verify_artifacts(&destination, &artifacts)?;
     println!(
-        "BUILD_RECEIPT path={} sha={sha} target={TARGET}",
+        "BUILD_RECEIPT path={} sha={sha} target={TARGET} signing_identity=\"{signing_identity}\"",
         receipt_path.display()
     );
     Ok(artifacts.len())

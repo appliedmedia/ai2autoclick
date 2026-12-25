@@ -23,10 +23,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ENTRY: &str = "--screenwake-owned-process";
-const SCOPE: &str = "SCREENWAKE_BUILD_SESSION";
-const SCOPE_FD: &str = "SCREENWAKE_BUILD_SCOPE_FD";
-const LIFETIMES: &str = "SCREENWAKE_BUILD_LIFETIME_FDS";
+const ENTRY: &str = "--autoclick-owned-process";
+const SCOPE: &str = "AUTOCLICK_BUILD_SESSION";
+const SCOPE_FD: &str = "AUTOCLICK_BUILD_SCOPE_FD";
+const LIFETIMES: &str = "AUTOCLICK_BUILD_LIFETIME_FDS";
 const CLEANUP: Duration = Duration::from_secs(2);
 
 unsafe extern "C" {

@@ -1,0 +1,29 @@
+<!-- app.svg Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="app-title app-description">
+  <title id="app-title">AI2AutoClick application icon</title>
+  <desc id="app-description">Rounded cobalt squircle badge featuring a crisp pointing index finger hand with concentric click ripple rings at the fingertip.</desc>
+  <defs>
+    <linearGradient id="badge-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2c6bed"/>
+      <stop offset="1" stop-color="#173a8a"/>
+    </linearGradient>
+    <linearGradient id="hand-fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fffdf8"/>
+      <stop offset="1" stop-color="#e3ebf8"/>
+    </linearGradient>
+  </defs>
+  <rect id="app-squircle" x="96" y="96" width="832" height="832" rx="188" fill="url(#badge-bg)" stroke="#0e2559" stroke-width="18"/>
+  <g id="click-ripples" fill="none" stroke="#9ec5ff" stroke-linecap="round">
+    <path d="M352 292Q412 192 504 192Q596 192 656 292" stroke-width="24" opacity=".9"/>
+    <path d="M294 344Q370 132 504 132Q638 132 714 344" stroke-width="18" opacity=".45"/>
+  </g>
+  <g id="hand-silhouette" fill="url(#hand-fill)" stroke="#0e2559" stroke-width="22" stroke-linejoin="round">
+    <path d="M446 276C446 232 474 204 508 204C542 204 570 232 570 276V476H600C636 476 664 500 668 532H692C726 532 752 556 756 588H772C806 588 832 614 832 648V704C832 806 746 882 628 882H520C432 882 368 836 334 756L266 610C250 574 266 534 300 520C332 508 368 522 388 552L446 638V276Z"/>
+  </g>
+  <g id="finger-details" fill="none" stroke="#0e2559" stroke-width="18" stroke-linecap="round">
+    <path d="M570 480V606"/>
+    <path d="M668 534V626"/>
+    <path d="M756 590V656"/>
+  </g>
+</svg>
+<!-- end app.svg -->

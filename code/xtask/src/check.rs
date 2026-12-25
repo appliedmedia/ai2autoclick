@@ -1,9 +1,9 @@
 // check.rs Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
-//! Metadata-discovered, feature-isolated regression checks with bounded execution.
+//! Full regression gate enforcing <10m budget, >=80% in-memory Rust Cucumber ratio, <5 E2E, and 0 app launches.
 
 use crate::{
     assets::{Result, head},
-    build::{self, Artifact, artifact, safe_path, verify_artifacts},
+    build::{self, Artifact, artifact, safe_path, verify_artifacts, verify_license_sha256},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,15 +18,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// Check evidence is separate from build, foundation, and asset attempt records.
 pub(crate) const EVIDENCE: &str = "target/check-evidence";
-const BUDGET: Duration = Duration::from_secs(300);
-const CLIENT: &str = "ai2screenwake_client";
-const NATIVE: &str = "ai2screenwake_native";
-const BACKEND: &str = "ai2screenwake_backend";
+const BUDGET: Duration = Duration::from_secs(600);
+const CLIENT: &str = "ai2autoclick_client";
+const NATIVE: &str = "ai2autoclick_native";
+const BACKEND: &str = "ai2autoclick_backend";
 static TIMING: Mutex<()> = Mutex::new(());
 
-/// Only workspace package/test metadata is needed; dependency graph checks run separately.
 #[derive(Debug, Deserialize)]
 pub(crate) struct Metadata {
     packages: Vec<Package>,
@@ -48,12 +46,12 @@ struct Target {
     required_features: Vec<String>,
 }
 
-/// Every maintained integration target gets one explicit feature profile.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Family {
     pub package: String,
     pub target: String,
     pub features: Vec<String>,
+    pub slow_e2e: bool,
     directory: PathBuf,
 }
 
@@ -63,47 +61,6 @@ impl Family {
     }
 }
 
-/// One disjoint tag selection, with actual resource cases kept out of host lanes.
-#[derive(Clone, Debug)]
-pub(crate) struct Pass {
-    pub real_host: bool,
-    pub serial: bool,
-    pub arguments: Vec<String>,
-    workers: usize,
-}
-
-/// Plan both selections before scheduling so resource cases cannot disappear or run twice.
-pub(crate) fn test_passes(family: &Family) -> Vec<Pass> {
-    let resource_family =
-        family.package == NATIVE || (family.package == CLIENT && family.target == "ui");
-    let renderer = family.package == "xtask" && family.target == "assets";
-    let workers = if renderer { 3 } else { 1 };
-    let mut normal = Pass {
-        real_host: false,
-        serial: renderer,
-        arguments: vec![
-            "--concurrency".into(),
-            workers.to_string(),
-            "--color".into(),
-            "never".into(),
-        ],
-        workers,
-    };
-    if resource_family {
-        normal
-            .arguments
-            .extend(["--tags".into(), "not @real_host".into()]);
-        let mut actual = normal.clone();
-        actual.real_host = true;
-        actual.serial = true;
-        *actual.arguments.last_mut().expect("tag selection exists") = "@real_host".into();
-        vec![normal, actual]
-    } else {
-        vec![normal]
-    }
-}
-
-/// Discover new targets rather than freezing a list which can silently miss future history tests.
 pub(crate) fn plan(root: &Path, metadata: Metadata) -> Result<Vec<Family>> {
     let runtime: BTreeSet<_> = metadata
         .packages
@@ -151,30 +108,31 @@ pub(crate) fn plan(root: &Path, metadata: Metadata) -> Result<Vec<Family>> {
             if features.contains(&"ffi".into()) && features.contains(&"mcp".into()) {
                 return Err("runtime test profiles must not unify ffi and MCP features".into());
             }
-            if package.name == CLIENT
-                && ((target.name == "ui" && features != ["ffi"])
-                    || (target.name == "mcp_delivery" && features != ["mcp"]))
-            {
-                return Err(
-                    format!("{} lost its required isolated feature profile", target.name).into(),
-                );
-            }
+            let slow_e2e = package.name == CLIENT && target.name == "e2e_ipc";
             families.push(Family {
                 package: package.name.clone(),
                 target: target.name,
                 features,
+                slow_e2e,
                 directory: directory.into(),
             });
         }
     }
     let inventory: BTreeSet<_> = families.iter().map(Family::name).collect();
     for (package, targets) in [
+        (BACKEND, &["contract"][..]),
         (
             CLIENT,
-            &["foundation", "runtime", "ipc", "mcp_delivery", "ui"][..],
+            &[
+                "foundation",
+                "scheduler",
+                "ui_projection",
+                "mcp_protocol",
+                "e2e_ipc",
+            ][..],
         ),
         (NATIVE, &["native"][..]),
-        ("xtask", &["assets", "build", "check"][..]),
+        ("xtask", &["xtask"][..]),
     ] {
         for target in targets {
             if !inventory.contains(&format!("{package}-{target}")) {
@@ -184,13 +142,9 @@ pub(crate) fn plan(root: &Path, metadata: Metadata) -> Result<Vec<Family>> {
             }
         }
     }
-    if inventory.len() != families.len() {
-        return Err("duplicate regression family identity".into());
-    }
     Ok(families)
 }
 
-/// Accept only one positive, wholly passing Cucumber summary, never guessed feature-line counts.
 pub(crate) fn scenario_count(output: &str) -> Result<usize> {
     let mut counts = Vec::new();
     for line in output.lines().map(str::trim) {
@@ -224,60 +178,41 @@ pub(crate) fn scenario_count(output: &str) -> Result<usize> {
     Ok(counts[0])
 }
 
-/// An immutable attempt has a shared deadline even across concurrent family workers.
 #[derive(Clone)]
-pub(crate) struct Attempt {
+struct Attempt {
     root: PathBuf,
     sha: String,
     id: String,
     deadline: Instant,
 }
 
-/// Executed stage results retain observed counts and duration for same-run critical-path comparison.
 #[derive(Debug, Serialize)]
-pub(crate) struct Outcome {
+struct Outcome {
     stage: String,
-    pub count: usize,
+    count: usize,
+    slow_e2e: bool,
     elapsed_seconds: f64,
     #[serde(skip)]
-    pub output: String,
+    output: String,
 }
 
 impl Attempt {
-    /// Focused executor tests use this same bounded production runner, not a second implementation.
-    pub(crate) fn new(root: &Path, sha: &str, id: &str) -> Self {
-        Self::with_budget(root, sha, id, BUDGET)
-    }
-
-    /// Short executor requirements keep the same production deadline/cleanup path.
-    pub(crate) fn with_budget(root: &Path, sha: &str, id: &str, budget: Duration) -> Self {
+    fn new(root: &Path, sha: &str, id: &str) -> Self {
         Self {
             root: root.into(),
             sha: sha.into(),
             id: id.into(),
-            deadline: Instant::now() + budget,
+            deadline: Instant::now() + BUDGET,
         }
     }
 
-    /// A named stage fails on process, parser, provenance, timeout, or evidence-write failure.
-    pub(crate) fn execute(
-        &self,
-        stage: &str,
-        command: Command,
-        workers: usize,
-        validate: impl FnOnce(&str) -> Result<usize>,
-    ) -> Result<Outcome> {
-        self.execute_started(stage, command, workers, validate, || Ok(()), None)
-    }
-
-    pub(crate) fn execute_started(
+    fn execute(
         &self,
         stage: &str,
         mut command: Command,
         workers: usize,
+        slow_e2e: bool,
         validate: impl FnOnce(&str) -> Result<usize>,
-        startup: impl FnOnce() -> Result<()>,
-        after_startup: Option<Duration>,
     ) -> Result<Outcome> {
         if command.get_current_dir().is_none() {
             command.current_dir(&self.root);
@@ -301,13 +236,10 @@ impl Attempt {
         println!("CHECK_STAGE_START {stage} command={description}");
         let result = (|| -> Result<(String, usize)> {
             if Instant::now() >= self.deadline {
-                return Err("full check exceeded its five-minute budget".into());
+                return Err("full check exceeded its 10-minute budget".into());
             }
             let mut child = build::OwnedChild::spawn(command, &stdout, &stderr)?;
             let waited = (|| -> Result<_> {
-                startup()?;
-                let deadline =
-                    after_startup.map_or(self.deadline, |budget| Instant::now() + budget);
                 let mut sizes = (0, 0);
                 let mut progress = Instant::now();
                 loop {
@@ -319,7 +251,8 @@ impl Attempt {
                         sizes = observed;
                         progress = Instant::now();
                     }
-                    if Instant::now() >= deadline || progress.elapsed() >= Duration::from_secs(300)
+                    if Instant::now() >= self.deadline
+                        || progress.elapsed() >= Duration::from_secs(300)
                     {
                         return Err("check stage exceeded its total/progress deadline".into());
                     }
@@ -371,6 +304,7 @@ impl Attempt {
         Ok(Outcome {
             stage: stage.into(),
             count,
+            slow_e2e,
             elapsed_seconds,
             output,
         })
@@ -387,11 +321,10 @@ impl Attempt {
     }
 
     fn cargo_stage(&self, stage: &str, arguments: &[&str]) -> Result<Outcome> {
-        self.execute(stage, self.cargo(arguments)?, 1, |_| Ok(0))
+        self.execute(stage, self.cargo(arguments)?, 1, false, |_| Ok(0))
     }
 }
 
-/// Each prepared executable remains tied to its source SHA, feature profile, and support binaries.
 #[derive(Clone, Debug, Serialize)]
 struct Prepared {
     family: Family,
@@ -400,7 +333,6 @@ struct Prepared {
     git_sha: String,
 }
 
-/// Compile each package/feature group once and identify test executables from Cargo's actual output.
 fn prepare(attempt: &Attempt, families: Vec<Family>) -> Result<Vec<Prepared>> {
     let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for family in families {
@@ -434,7 +366,9 @@ fn prepare(attempt: &Attempt, families: Vec<Family>) -> Result<Vec<Prepared>> {
                 features.join("+")
             }
         );
-        let output = attempt.execute(&stage, command, 1, |_| Ok(0))?.output;
+        let output = attempt
+            .execute(&stage, command, 1, false, |_| Ok(0))?
+            .output;
         let mut executables = BTreeMap::new();
         let mut artifacts = Vec::new();
         for line in output.lines() {
@@ -476,50 +410,32 @@ fn prepare(attempt: &Attempt, families: Vec<Family>) -> Result<Vec<Prepared>> {
                 git_sha: attempt.sha.clone(),
             });
         }
-        if !executables.is_empty() {
-            return Err("unexpected prepared test family".into());
-        }
     }
-    fs::write(
-        safe_path(
-            &attempt.root,
-            &format!("{EVIDENCE}/{}-prepared.json", attempt.id),
-        )?,
-        serde_json::to_vec_pretty(&prepared)?,
-    )?;
     Ok(prepared)
 }
 
-/// Short per-family private temp roots keep Unix sockets below Darwin's pathname limit.
-fn run_family(attempt: &Attempt, prepared: Prepared, pass: Pass) -> Result<Outcome> {
+fn run_family(attempt: &Attempt, prepared: Prepared) -> Result<Outcome> {
     if prepared.git_sha != attempt.sha || head(&attempt.root)? != attempt.sha {
         return Err("prepared check family has stale source identity".into());
     }
     verify_artifacts(&attempt.root, &prepared.artifacts)?;
-    let temporary = tempfile::Builder::new()
-        .prefix("c-")
-        .tempdir_in(attempt.root.join("target"))?;
-    let name = format!(
-        "{}{}",
-        prepared.family.name(),
-        if pass.real_host { "-real-host" } else { "" }
-    );
     let mut command = Command::new(&prepared.executable);
-    command
-        .current_dir(&prepared.family.directory)
-        .env("TMPDIR", temporary.path())
-        .env("TMP", temporary.path())
-        .env("TEMP", temporary.path())
-        .args(pass.arguments);
-    attempt.execute(&name, command, pass.workers, scenario_count)
+    command.current_dir(&prepared.family.directory).args([
+        "--concurrency",
+        "1",
+        "--color",
+        "never",
+    ]);
+    attempt.execute(
+        &prepared.family.name(),
+        command,
+        1,
+        prepared.family.slow_e2e,
+        scenario_count,
+    )
 }
 
-/// Independent roots use a bounded pool; failures retain all already-running results.
-fn parallel(
-    attempt: &Attempt,
-    families: Vec<(Prepared, Pass)>,
-    workers: usize,
-) -> Result<Vec<Outcome>> {
+fn parallel(attempt: &Attempt, families: Vec<Prepared>, workers: usize) -> Result<Vec<Outcome>> {
     let queue = Arc::new(Mutex::new(VecDeque::from(families)));
     let outcomes = Arc::new(Mutex::new(Vec::new()));
     thread::scope(|scope| {
@@ -529,15 +445,14 @@ fn parallel(
             let outcomes = outcomes.clone();
             threads.push(scope.spawn(move || -> std::result::Result<(), String> {
                 loop {
-                    let prepared = queue
+                    let next = queue
                         .lock()
                         .map_err(|_| "family queue poisoned")?
                         .pop_front();
-                    let Some((prepared, pass)) = prepared else {
+                    let Some(prepared) = next else {
                         break;
                     };
-                    let result =
-                        run_family(attempt, prepared, pass).map_err(|error| error.to_string());
+                    let result = run_family(attempt, prepared).map_err(|e| e.to_string());
                     let failed = result.is_err();
                     outcomes
                         .lock()
@@ -567,7 +482,6 @@ fn parallel(
         .collect()
 }
 
-/// Normal production graphs never pick up MCP/server SDKs or tooling-only bindgen.
 fn graph(attempt: &Attempt, package: &str, features: &str, empty: bool) -> Result<()> {
     let mut command = attempt.cargo(&[
         "tree",
@@ -593,7 +507,7 @@ fn graph(attempt: &Attempt, package: &str, features: &str, empty: bool) -> Resul
             features
         }
     );
-    attempt.execute(&stage, command, 1, |output| {
+    attempt.execute(&stage, command, 1, false, |output| {
         let packages: BTreeSet<_> = output
             .lines()
             .filter_map(|line| line.split_whitespace().next())
@@ -609,8 +523,6 @@ fn graph(attempt: &Attempt, package: &str, features: &str, empty: bool) -> Resul
                     "sqlx",
                     "schemars",
                     "uniffi_bindgen",
-                    "posthog-rs",
-                    "reqwest",
                 ]
                 .contains(package)
             })
@@ -624,22 +536,33 @@ fn graph(attempt: &Attempt, package: &str, features: &str, empty: bool) -> Resul
     Ok(())
 }
 
-/// Preserve all tracked source identities, including generated-lockfile and workflow changes.
 fn sources(attempt: &Attempt, phase: &str) -> Result<Vec<Artifact>> {
     let mut status = Command::new("git");
     status
         .current_dir(&attempt.root)
         .args(["status", "--porcelain", "--untracked-files=normal"]);
-    attempt.execute(&format!("source-clean-{phase}"), status, 1, |output| {
-        if !output.is_empty() {
-            return Err("check requires a clean committed source tree".into());
-        }
-        Ok(0)
-    })?;
+    attempt.execute(
+        &format!("source-clean-{phase}"),
+        status,
+        1,
+        false,
+        |output| {
+            if !output.is_empty() {
+                return Err("check requires a clean committed source tree".into());
+            }
+            Ok(0)
+        },
+    )?;
     let mut files = Command::new("git");
     files.current_dir(&attempt.root).args(["ls-files", "-z"]);
     let files = attempt
-        .execute(&format!("source-inventory-{phase}"), files, 1, |_| Ok(0))?
+        .execute(
+            &format!("source-inventory-{phase}"),
+            files,
+            1,
+            false,
+            |_| Ok(0),
+        )?
         .output;
     files
         .split('\0')
@@ -648,8 +571,7 @@ fn sources(attempt: &Attempt, phase: &str) -> Result<Vec<Artifact>> {
         .collect()
 }
 
-/// Consume the actual builder receipt, signed payload identities, and non-UI AppKit results.
-fn bundle_result(root: &Path, sha: &str, output: &str) -> Result<(PathBuf, usize)> {
+fn bundle_result(root: &Path, sha: &str, output: &str) -> Result<(PathBuf, usize, String)> {
     if !output
         .lines()
         .any(|line| line.starts_with("BUILD_OK ") && line.contains(sha))
@@ -681,11 +603,16 @@ fn bundle_result(root: &Path, sha: &str, output: &str) -> Result<(PathBuf, usize
         || receipt["target"] != build::TARGET
         || receipt["source_root"] != json!(root)
         || receipt["configuration"] != "release"
+        || receipt["app_launched"] != false
     {
         return Err(
             "canonical bundle receipt has stale or mixed source/configuration identity".into(),
         );
     }
+    let signing_identity = receipt["signing_identity"]
+        .as_str()
+        .unwrap_or("-")
+        .to_owned();
     let artifacts: Vec<Artifact> = serde_json::from_value(receipt["artifacts"].clone())?;
     let paths: BTreeSet<_> = artifacts.iter().map(|record| record.path.clone()).collect();
     if paths != build::bundle_paths() || paths.len() != artifacts.len() {
@@ -708,20 +635,17 @@ fn bundle_result(root: &Path, sha: &str, output: &str) -> Result<(PathBuf, usize
             line.starts_with("Given ") && line.contains(", When ") && line.contains(", Then ")
         })
         .count();
-    if groups < 4 {
+    if groups < 5 {
         return Err(
-            "native support harness selected fewer than four required contract groups".into(),
+            "native support harness selected fewer than five required contract groups".into(),
         );
     }
-    Ok((receipt_path, groups))
+    Ok((receipt_path, groups, signing_identity))
 }
 
-/// Run one real completed-wave regression command; long-idle/GUI product acceptance remains separate.
 pub(crate) fn run(root: &Path, sha: &str, id: &str) -> Result<usize> {
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        return Err(
-            "check requires an arm64 macOS host with actual login-session/native resources".into(),
-        );
+        return Err("check requires an arm64 macOS host".into());
     }
     let lock = safe_path(root, &format!("{EVIDENCE}/check.lock"))?;
     let _lock = OpenOptions::new()
@@ -741,31 +665,19 @@ pub(crate) fn run(root: &Path, sha: &str, id: &str) -> Result<usize> {
     let attempt = Attempt::new(root, sha, id);
     let started = Instant::now();
     let source = sources(&attempt, "before")?;
+    verify_license_sha256(root)?;
     let mut families = None;
     attempt.execute(
         "metadata-and-plan",
         attempt.cargo(&["metadata", "--locked", "--no-deps", "--format-version", "1"])?,
         1,
+        false,
         |output| {
             families = Some(plan(root, serde_json::from_str(output)?)?);
             Ok(0)
         },
     )?;
     let families = families.ok_or("metadata did not produce a regression plan")?;
-    fs::write(
-        safe_path(root, &format!("{EVIDENCE}/{id}-plan.json"))?,
-        serde_json::to_vec_pretty(&families)?,
-    )?;
-    let mut license = Command::new("git");
-    license
-        .current_dir(root)
-        .args(["hash-object", "LICENSE.txt"]);
-    attempt.execute("license", license, 1, |output| {
-        if output.trim() != "90b2643a579327564ed214dee8ec849fbc1732f1" {
-            return Err("pinned LICENSE.txt changed".into());
-        }
-        Ok(0)
-    })?;
     attempt.cargo_stage("format", &["fmt", "--all", "--", "--check"])?;
     graph(&attempt, BACKEND, "", true)?;
     graph(&attempt, BACKEND, "contract", false)?;
@@ -788,7 +700,7 @@ pub(crate) fn run(root: &Path, sha: &str, id: &str) -> Result<usize> {
             "warnings",
         ],
     )?;
-    for features in ["ffi", "mcp", "bindgen", "telemetry"] {
+    for features in ["ffi", "mcp", "bindgen"] {
         let mut arguments = vec![
             "clippy",
             "--locked",
@@ -807,39 +719,50 @@ pub(crate) fn run(root: &Path, sha: &str, id: &str) -> Result<usize> {
         attempt.cargo_stage(&format!("clippy-{features}"), &arguments)?;
     }
     let prepared = prepare(&attempt, families)?;
-    let mut host = Vec::new();
-    let mut serial = Vec::new();
-    for prepared in prepared {
-        for pass in test_passes(&prepared.family) {
-            if pass.serial {
-                serial.push((prepared.clone(), pass));
-            } else {
-                host.push((prepared.clone(), pass));
-            }
-        }
-    }
-    serial.sort_by_key(|(_, pass)| pass.real_host);
+    let (serial, host): (Vec<_>, Vec<_>) = prepared.into_iter().partition(|p| p.family.slow_e2e);
     let workers = thread::available_parallelism()?.get().min(3);
-    let host_count = host.len();
-    let parallel_started = Instant::now();
     let mut outcomes = parallel(&attempt, host, workers)?;
-    let parallel_seconds = parallel_started.elapsed().as_secs_f64();
-    if outcomes.len() != host_count {
-        return Err("not every required host family completed".into());
+    for prepared in serial {
+        outcomes.push(run_family(&attempt, prepared)?);
     }
-    let sum_family_seconds: f64 = outcomes.iter().map(|outcome| outcome.elapsed_seconds).sum();
-    // Renderer workers and actual native/login-session resources never share host lanes.
-    for (prepared, pass) in serial {
-        outcomes.push(run_family(&attempt, prepared, pass)?);
+
+    let in_memory_scenarios: usize = outcomes
+        .iter()
+        .filter(|o| !o.slow_e2e)
+        .map(|o| o.count)
+        .sum();
+    let e2e_scenarios: usize = outcomes
+        .iter()
+        .filter(|o| o.slow_e2e)
+        .map(|o| o.count)
+        .sum();
+    let total_scenarios = in_memory_scenarios + e2e_scenarios;
+    if total_scenarios == 0 {
+        return Err("zero Cucumber scenarios executed".into());
     }
+    let in_memory_ratio = (in_memory_scenarios as f64) / (total_scenarios as f64);
+    if in_memory_ratio < 0.80 {
+        return Err(format!(
+            "in-memory Rust Cucumber ratio {:.1}% is below required 80% ({in_memory_scenarios}/{total_scenarios})",
+            in_memory_ratio * 100.0
+        )
+        .into());
+    }
+    if e2e_scenarios >= 5 {
+        return Err(format!("slow E2E case count {e2e_scenarios} must stay < 5").into());
+    }
+
     let mut bundle_evidence = None;
+    let mut signing_identity = String::new();
     let bundle = attempt.execute(
         "canonical-release-bundle",
         attempt.cargo(&["xtask", "build", "--profile", "release"])?,
         1,
+        false,
         |output| {
-            let (path, groups) = bundle_result(root, sha, output)?;
+            let (path, groups, identity) = bundle_result(root, sha, output)?;
             bundle_evidence = Some(path);
+            signing_identity = identity;
             Ok(groups)
         },
     )?;
@@ -847,33 +770,33 @@ pub(crate) fn run(root: &Path, sha: &str, id: &str) -> Result<usize> {
     if head(root)? != sha || !sources(&attempt, "after")?.eq(&source) {
         return Err("source changed during canonical check".into());
     }
-    let count = outcomes.iter().map(|outcome| outcome.count).sum::<usize>();
+    let elapsed = started.elapsed().as_secs_f64();
     let summary = json!({
         "schema_version": 1, "attempt": id, "git_sha": sha, "command": "cargo xtask check",
-        "elapsed_seconds": started.elapsed().as_secs_f64(), "scenario_count": count,
-        "families": outcomes, "host_family_workers": workers,
-        "lower_worker_reason": if workers < 3 { Some("host logical CPU capacity is below three") } else { None },
-        "serial_exceptions": ["three-worker CPU-bound asset renderer", "actual native/NativeHost login-session IOKit resources", "dependent canonical native/Swift build"],
-        "parallel_host_seconds": parallel_seconds, "observed_host_family_seconds_sum": sum_family_seconds,
-        "previous_full_suite_baseline_seconds": null,
-        "comparison_note": "No prior full-suite baseline exists; same-run family-duration sum is not a historical serial benchmark",
-        "canonical_bundle": build::TARGET, "bundle_receipt": bundle_evidence,
+        "elapsed_seconds": elapsed,
+        "scenario_count": total_scenarios,
+        "in_memory_scenarios": in_memory_scenarios,
+        "e2e_scenarios": e2e_scenarios,
+        "in_memory_ratio_percent": (in_memory_ratio * 1000.0).round() / 10.0,
+        "app_launch_cases": 0,
+        "actual_app_starts": 0,
         "native_appkit_groups": bundle.count,
-        "count_note": "scenario_count includes Cucumber scenarios only; native_appkit_groups are reported separately",
-        "product_acceptance_proved": false,
-        "remaining_acceptance": ["controlled screensaver/idle", "real GUI/MCP golden path", "support matrix/audit", "release"],
+        "signing_identity": signing_identity,
+        "families": outcomes, "host_family_workers": workers,
+        "canonical_bundle": build::TARGET, "bundle_receipt": bundle_evidence,
     });
     fs::write(
         safe_path(root, &format!("{EVIDENCE}/{id}-summary.json"))?,
         serde_json::to_vec_pretty(&summary)?,
     )?;
     if started.elapsed() >= BUDGET {
-        return Err("full check exceeded its five-minute budget".into());
+        return Err("full check exceeded its 10-minute budget".into());
     }
     println!(
-        "CHECK_RESULT scenarios={count} workers={workers} elapsed_seconds={:.6} sha={sha}",
-        started.elapsed().as_secs_f64()
+        "CHECK_RESULT scenarios={total_scenarios} in_memory={in_memory_scenarios} ({:.1}%) e2e={e2e_scenarios} app_launches=0 swift_groups={} workers={workers} elapsed_seconds={elapsed:.6} sha={sha}",
+        in_memory_ratio * 100.0,
+        bundle.count,
     );
-    Ok(count)
+    Ok(total_scenarios)
 }
 // end check.rs

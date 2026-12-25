@@ -19,6 +19,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Canonical completed-wave regression
+        env:
+          AI2AC_SIGN_IDENTITY: "-"
         run: cargo xtask check
       - name: Retain successful and failed check evidence
         if: always()
@@ -29,6 +31,6 @@ jobs:
           retention-days: 14
           path: |
             target/check-evidence/
-            target/ai2sw/build-evidence/
-            target/ai2sw/assets-evidence/
+            target/ai2ac/build-evidence/
+            target/ai2ac/assets-evidence/
 # end check.yml

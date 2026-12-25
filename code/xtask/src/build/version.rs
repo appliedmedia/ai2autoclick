@@ -60,7 +60,7 @@ impl BuildVersion {
     /// Changing even only the revision changes every Cargo producer's tracked compiler input.
     pub(crate) fn stamp(&self, sha: &str) -> String {
         format!(
-            "AI2SW_BUILD:{}:{sha}:release:aarch64-apple-darwin:macos13.0",
+            "AI2AC_BUILD:{}:{sha}:release:aarch64-apple-darwin:macos13.0",
             self.display()
         )
     }
@@ -80,16 +80,16 @@ impl BuildVersion {
     /// Generate native metadata without modifying the committed producer template.
     pub(crate) fn plist(&self, template: &str) -> Result<String> {
         self.validate()?;
-        if template.matches("@AI2SW_BUILD_DATE@").count() != 1
-            || template.matches("@AI2SW_BUILD_REVISION@").count() != 1
+        if template.matches("@AI2AC_BUILD_DATE@").count() != 1
+            || template.matches("@AI2AC_BUILD_REVISION@").count() != 1
         {
             return Err(
                 "native plist must contain exactly one frozen date and revision input".into(),
             );
         }
         Ok(template
-            .replace("@AI2SW_BUILD_DATE@", &self.date)
-            .replace("@AI2SW_BUILD_REVISION@", &self.revision.to_string()))
+            .replace("@AI2AC_BUILD_DATE@", &self.date)
+            .replace("@AI2AC_BUILD_REVISION@", &self.revision.to_string()))
     }
 }
 

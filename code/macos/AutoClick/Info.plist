@@ -1,0 +1,20 @@
+<!-- Info.plist Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>ai2ac</string>
+    <key>CFBundleIdentifier</key><string>com.appliedmedia.AutoClick</string>
+    <key>CFBundleName</key><string>AI2AutoClick</string>
+    <key>CFBundleDisplayName</key><string>AI2AutoClick</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>@AI2AC_BUILD_REVISION@</string>
+    <key>CFBundleShortVersionString</key><string>@AI2AC_BUILD_DATE@</string>
+    <key>CFBundleIconFile</key><string>app.icns</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSAccessibilityUsageDescription</key><string>AI2AutoClick uses Accessibility permission to send synthetic mouse clicks at your pointer and listen for your global on/off hotkey.</string>
+</dict>
+</plist>
+<!-- end Info.plist -->
