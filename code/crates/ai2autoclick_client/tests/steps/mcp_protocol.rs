@@ -87,21 +87,22 @@ async fn exchange(messages: Vec<Value>) -> Vec<Value> {
     let server = tokio::spawn(async move { service.serve_io(server_in, server_out).await });
 
     let mut writer = client_in;
-    for msg in &messages {
-        let mut line = serde_json::to_vec(msg).expect("serialize");
-        line.push(b'\n');
-        writer.write_all(&line).await.expect("write");
-    }
-    writer.flush().await.expect("flush");
-    drop(writer);
-
     let mut reader = BufReader::new(client_out);
     let mut responses = Vec::new();
     let mut line = String::new();
-    while reader.read_line(&mut line).await.expect("read") > 0 {
-        responses.push(serde_json::from_str(&line).expect("json response"));
-        line.clear();
+    for msg in &messages {
+        let mut bytes = serde_json::to_vec(msg).expect("serialize");
+        bytes.push(b'\n');
+        writer.write_all(&bytes).await.expect("write");
+        writer.flush().await.expect("flush");
+        if msg.get("id").is_some() {
+            line.clear();
+            let read = reader.read_line(&mut line).await.expect("read");
+            assert!(read > 0, "expected JSON-RPC response for {msg}");
+            responses.push(serde_json::from_str(&line).expect("json response"));
+        }
     }
+    drop(writer);
     server.await.expect("server join").expect("server ok");
     responses
 }

@@ -97,8 +97,9 @@ fn live_owner(world: &mut E2eWorld) {
         .prefix("ac-e2e-")
         .tempdir_in("/tmp")
         .expect("tempdir");
-    let runtime_dir = temp.path().join("run");
-    let log_dir = temp.path().join("logs/AI2AutoClick");
+    let root = temp.path().canonicalize().expect("canonical tempdir");
+    let runtime_dir = root.join("run");
+    let log_dir = root.join("logs/AI2AutoClick");
     fs::create_dir_all(&log_dir).expect("log dir");
     fs::set_permissions(&log_dir, fs::Permissions::from_mode(0o700)).expect("chmod log dir");
     let log_path = log_dir.join("20261224th120000_ai2ac.log");
