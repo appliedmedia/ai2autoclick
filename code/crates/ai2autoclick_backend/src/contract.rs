@@ -15,7 +15,8 @@ mod session;
 
 pub use UiTypes::{AccessibilityPresentation, Projection, WebsiteCompletion};
 pub use hotkey::{
-    HotkeyCapturePresentation, HotkeyConfigured, HotkeySpec, HotkeyUpdate, ModifierFlags,
+    HotkeyCaptureOutcome, HotkeyCapturePresentation, HotkeyConfigured, HotkeySpec, HotkeyUpdate,
+    ModifierFlags,
 };
 pub use identity::{EntityId, IdGeneration};
 pub use journal::{ActionJournal, JournalAppend, JournalEntry, JournalHistory, LOG_MEMORY_LIMIT};
@@ -24,9 +25,9 @@ pub use registry::{
     ReadableLogFormatter, Registry, RegistryBuilder, StartupError, Subscription, WeakEmitter,
 };
 pub use session::{
-    Abandoned, ClickEmitted, ClickRateOutcome, ClickRateUpdate, ControlResult, OwnerClosed,
-    OwnerControl, OwnerLocation, Settlement, StartClickingRequest, StartSource,
-    StopClickingRequest, StopSource, ToggleClickingRequest,
+    ClickEmitted, ClickRateOutcome, ClickRateUpdate, ControlResult, OwnerClosed, OwnerControl,
+    OwnerLocation, Settlement, StartClickingRequest, StartSource, StopClickingRequest, StopSource,
+    ToggleClickingRequest,
 };
 
 /// Maximum click rate in tenths of a click per second (`200.0` clicks/sec).
@@ -97,6 +98,35 @@ pub fn parse_mcp_clicks_per_sec(value: f64) -> Result<u32, Fault> {
         ));
     }
     Ok(tenths as u32)
+}
+
+/// Clamp and round a thin-UI stepper clicks/sec float into tenths (`0..=2000`).
+pub fn clamp_stepper_rate_tenths(value: f64) -> u32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let clamped = value.clamp(0.0, 200.0);
+    (clamped * 10.0).round() as u32
+}
+
+/// Parse, clamp, and round a raw UI rate text field string into tenths (`0..=2000`), preserving fallback on unparseable input.
+pub fn parse_ui_click_rate_input(raw: &str, fallback_tenths: u32) -> u32 {
+    let trimmed = raw.trim();
+    match trimmed.parse::<f64>() {
+        Ok(value) if value.is_finite() => clamp_stepper_rate_tenths(value),
+        _ => fallback_tenths.min(MAX_CLICKS_PER_SEC_TENTHS),
+    }
+}
+
+/// Parse a canonical build version string (`vYYYY.MM.DD (N)`) into its `P:ID:genus_form` `build-id` (`30000 + N`).
+pub fn parse_build_id(version: &str) -> u32 {
+    let revision = version
+        .rsplit_once('(')
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .and_then(|digits| digits.parse::<u32>().ok())
+        .filter(|&rev| (1..=9999).contains(&rev))
+        .unwrap_or(0);
+    30000 + revision
 }
 
 /// Observed auto-clicking status, never a speculative acknowledgement of requested intent.
@@ -291,14 +321,9 @@ pub mod Clicking {
         pub mod Snapshot {
             action!(Update, super::super::super::Status, false);
         }
-        /// Request deadline progress and terminal settlement.
+        /// Terminal request settlement.
         pub mod Request {
-            action!(Progress, super::super::super::CorrelationId, false);
             action!(End, super::super::super::Settlement, false);
-        }
-        /// Peer disconnection notification release.
-        pub mod Abandon {
-            action!(Update, super::super::super::Abandoned, false);
         }
     }
 
@@ -311,7 +336,7 @@ pub mod Clicking {
         }
     }
 
-    /// Synthetic mouse click emission progress.
+    /// Synthetic mouse click emission summaries (throttled / on stop, never per-click fsync).
     pub mod Emitter {
         /// Observed synthetic click count advances.
         pub mod Click {
@@ -341,23 +366,13 @@ pub mod Hotkey {
         }
     }
 
-    /// Interactive hotkey capture button lifecycle.
+    /// Interactive hotkey capture button lifecycle (one Operation word `Shortcut` per `P:ID:genus_form`).
     pub mod Capture {
-        /// Enter hotkey capture mode.
-        pub mod Mode {
+        /// Enter capture (`Begin`), observe held modifiers (`Progress`), and finish with Committed or Cleared (`End`).
+        pub mod Shortcut {
             action!(Begin, super::super::super::Empty, true);
-        }
-        /// Live modifier flags observed while capturing.
-        pub mod Modifiers {
-            action!(Update, super::super::super::ModifierFlags, true);
-        }
-        /// Commit a captured key or key combination.
-        pub mod Commit {
-            action!(End, super::super::super::HotkeySpec, true);
-        }
-        /// Clear the hotkey to `None` on click-away, focus loss, or Escape.
-        pub mod Clear {
-            action!(End, super::super::super::Empty, true);
+            action!(Progress, super::super::super::ModifierFlags, true);
+            action!(End, super::super::super::HotkeyCaptureOutcome, true);
         }
         /// Projected capture state for UI rendering.
         pub mod State {
@@ -399,16 +414,9 @@ pub mod Accessibility {
     }
 }
 
-/// Native menu presentation and auxiliary UI Actions (`Ui:<Thing>:<Operation>:<Moment>`).
+/// Auxiliary UI lifecycle Actions (`Ui:<Thing>:<Operation>:<Moment>`).
 #[allow(non_snake_case)]
 pub mod Ui {
-    /// Observed menu presentation projection.
-    pub mod Menu {
-        /// Render update delivered to the thin Swift view.
-        pub mod Render {
-            action!(Update, super::super::super::Projection, false);
-        }
-    }
     /// Explicit user-requested product website opening (`https://ai2ac.info`).
     pub mod Website {
         /// Open the fixed product website.

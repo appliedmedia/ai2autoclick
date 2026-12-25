@@ -263,6 +263,13 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
     private static let hoverDelay: TimeInterval = 0.65
     private static let popoverWidth: CGFloat = 264
     private static let popoverHeight: CGFloat = 276
+    // macOS automatically sets NSEvent.ModifierFlags.function on F1-F19 and navigation/arrow keys.
+    private static let implicitFunctionKeyCodes: Set<UInt16> = [
+        122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, // F1-F12
+        105, 107, 113, 106, 64, 79, 80, 90,                     // F13-F20
+        115, 116, 117, 119, 121,                                // Home, PageUp, FwdDel, End, PageDown
+        123, 124, 125, 126,                                     // Arrow keys
+    ]
 
     let popover: NSPopover
     let preview = NSImageView(frame: NSRect(x: 84, y: 152, width: 96, height: 96))
@@ -291,8 +298,10 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
     private let images: [String: NSImage]
 
     private var hasProjection = false
+    private var renderedText: [String: String] = [:]
+    private var renderedFlags: [String: Bool] = [:]
     private var isCapturingHotkey = false
-    private var accessibilityInstalled = false
+    private var rateCommittedByReturn = false
     private var hoverTimer: Timer?
     private var hoverStarted: TimeInterval?
     private var hoverQuit = false
@@ -502,12 +511,19 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
         emit(.queryAccessibility)
         menuAnchor = button.bounds
         if displaySurfaces {
+            // Activate the accessory app so local hotkey capture and rateField receive keyboard focus.
+            if #available(macOS 14.0, *) {
+                NSApplication.shared.activate()
+            } else {
+                NSApplication.shared.activate(ignoringOtherApps: true)
+            }
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
     }
 
     func popoverWillClose(_ notification: Notification) {
         if isCapturingHotkey {
+            isCapturingHotkey = false
             stopCaptureMonitor()
             emit(.clearHotkeyCapture)
         }
@@ -592,55 +608,40 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
         }
     }
 
-    // MARK: - Clicks per sec control
+    // MARK: - Clicks per sec control (raw input forwarded to Rust; zero Swift clamping/formatting)
 
     @objc func rateFieldCommitted() {
         if isCapturingHotkey {
+            isCapturingHotkey = false
             stopCaptureMonitor()
             emit(.clearHotkeyCapture)
         }
-        commitRateString(rateField.stringValue)
+        rateCommittedByReturn = true
+        emit(.setClicksPerSecInput(raw: rateField.stringValue))
     }
 
     func controlTextDidEndEditing(_ obj: Notification) {
-        commitRateString(rateField.stringValue)
+        if rateCommittedByReturn {
+            rateCommittedByReturn = false
+            return
+        }
+        emit(.setClicksPerSecInput(raw: rateField.stringValue))
     }
 
     @objc func rateStepperChanged() {
         if isCapturingHotkey {
+            isCapturingHotkey = false
             stopCaptureMonitor()
             emit(.clearHotkeyCapture)
         }
-        let tenths = clampRateToTenths(rateStepper.doubleValue)
-        rateField.stringValue = formatTenths(tenths)
-        emit(.setClicksPerSecTenths(tenths: tenths))
-    }
-
-    func commitRateString(_ raw: String) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let value = Double(trimmed), value.isFinite else {
-            rateField.stringValue = formatTenths(clampRateToTenths(rateStepper.doubleValue))
-            return
-        }
-        let tenths = clampRateToTenths(value)
-        rateStepper.doubleValue = Double(tenths) / 10.0
-        rateField.stringValue = formatTenths(tenths)
-        emit(.setClicksPerSecTenths(tenths: tenths))
-    }
-
-    private func clampRateToTenths(_ value: Double) -> UInt32 {
-        let clamped = min(max(value, 0.0), 200.0)
-        return UInt32((clamped * 10.0).rounded())
-    }
-
-    private func formatTenths(_ tenths: UInt32) -> String {
-        "\(tenths / 10).\(tenths % 10)"
+        emit(.setClicksPerSecStepper(value: rateStepper.doubleValue))
     }
 
     // MARK: - Hotkey capture control
 
     @objc func hotkeyButtonPressed() {
         if isCapturingHotkey {
+            isCapturingHotkey = false
             stopCaptureMonitor()
             emit(.clearHotkeyCapture)
         } else {
@@ -684,19 +685,25 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
             return nil
         case .keyDown:
             if event.keyCode == 53 {
+                isCapturingHotkey = false
                 stopCaptureMonitor()
                 emit(.clearHotkeyCapture)
                 return nil
             }
             let flags = event.modifierFlags
+            // Strip macOS's implicit .function flag on F1-F20 and navigation/arrow keys (ARCH-4/QUAL-7).
+            let explicitFn = Self.implicitFunctionKeyCodes.contains(event.keyCode)
+                ? false
+                : flags.contains(.function)
             let label = Self.keyLabel(for: event.keyCode, characters: event.charactersIgnoringModifiers)
+            isCapturingHotkey = false
             stopCaptureMonitor()
             emit(.commitHotkeyCapture(
                 cmd: flags.contains(.command),
                 ctrl: flags.contains(.control),
                 shift: flags.contains(.shift),
                 opt: flags.contains(.option),
-                fnKey: flags.contains(.function),
+                fnKey: explicitFn,
                 keyCode: event.keyCode,
                 keyLabel: label
             ))
@@ -710,6 +717,7 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
                 insideHotkeyButton = false
             }
             if !insideHotkeyButton {
+                isCapturingHotkey = false
                 stopCaptureMonitor()
                 emit(.clearHotkeyCapture)
             }
@@ -755,16 +763,18 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
 
     @objc func installAccessibilityPressed() {
         if isCapturingHotkey {
+            isCapturingHotkey = false
             stopCaptureMonitor()
             emit(.clearHotkeyCapture)
         }
-        if !accessibilityInstalled {
+        if accessibilityButton.isEnabled {
             emit(.installAccessibility)
         }
     }
 
     @objc func showInfo() {
         if isCapturingHotkey {
+            isCapturingHotkey = false
             stopCaptureMonitor()
             emit(.clearHotkeyCapture)
         }
@@ -773,6 +783,7 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
 
     @objc func showLog() {
         if isCapturingHotkey {
+            isCapturingHotkey = false
             stopCaptureMonitor()
             emit(.clearHotkeyCapture)
         }
@@ -781,18 +792,21 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
     }
 
     @objc func quit() {
-        suspendStatusHoverForQuit()
+        // Clear capture state BEFORE closing popover so popoverWillClose does not emit ClearHotkeyCapture (QUAL-12).
+        isCapturingHotkey = false
         stopCaptureMonitor()
+        suspendStatusHoverForQuit()
         popover.performClose(nil)
         emit(.quit)
     }
 
-    // MARK: - Rust projection rendering
+    // MARK: - Rust projection rendering (supports full attach + changed-section deltas)
 
     func render(text: [String: String], flags: [String: Bool]) {
         if flags["terminate"] == true {
-            suspendStatusHoverForQuit()
+            isCapturingHotkey = false
             stopCaptureMonitor()
+            suspendStatusHoverForQuit()
             hasProjection = false
             hideLog()
             terminate()
@@ -811,46 +825,57 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
             return
         }
 
-        guard let status = text["status"],
-              let asset = text["icon_asset"],
-              let previewAsset = text["preview_asset"],
-              let accessible = text["accessibility"],
-              let tooltip = text["tooltip"],
-              let version = text["version"],
-              let rateLabelText = text["rate_label"],
-              let rateValue = text["rate_value"],
-              let rateTenthsText = text["rate_tenths"],
+        // Merge incoming delta keys on top of the current rendered projection cache.
+        for (key, value) in text {
+            renderedText[key] = value
+        }
+        for (key, value) in flags {
+            renderedFlags[key] = value
+        }
+        let openInfoNow = flags["open_info"] == true
+        renderedFlags["open_info"] = false
+
+        guard let status = renderedText["status"],
+              let asset = renderedText["icon_asset"],
+              let previewAsset = renderedText["preview_asset"],
+              let accessible = renderedText["accessibility"],
+              let tooltip = renderedText["tooltip"],
+              let version = renderedText["version"],
+              let rateLabelText = renderedText["rate_label"],
+              let rateValue = renderedText["rate_value"],
+              let rateTenthsText = renderedText["rate_tenths"],
               let rateTenths = UInt32(rateTenthsText),
-              let rateTooltip = text["rate_tooltip"],
-              let hotkeyPrefix = text["hotkey_prefix"],
-              let hotkeyValue = text["hotkey_value"],
-              let accessibilityTitle = text["accessibility_title"],
-              let accessibilityHelp = text["accessibility_help"],
-              let infoLabel = text["info_label"],
-              let infoHelp = text["info_help"],
-              let infoUrl = text["info_url"],
-              let showLog = text["show_log"],
-              let quit = text["quit"],
-              let openMenu = text["open_menu"],
-              let hoverClickingLabel = text["hover_clicking_label"],
-              let hoverClickingValue = text["hover_clicking_value"],
-              let hoverAccessibilityLabel = text["hover_accessibility_label"],
-              let hoverAccessibilityValue = text["hover_accessibility_value"],
-              let hoverHotkeyLabel = text["hover_hotkey_label"],
-              let hoverHotkeyValue = text["hover_hotkey_value"],
-              let hoverRateLabel = text["hover_rate_label"],
-              let hoverRateValue = text["hover_rate_value"],
-              let hoverLogLabel = text["hover_log_label"],
-              let hoverVersionLabel = text["hover_version_label"],
-              let hoverSiteLabel = text["hover_site_label"],
-              let quitEnabled = flags["quit_enabled"],
-              let installed = flags["accessibility_installed"],
-              let capturing = flags["hotkey_capturing"],
-              let hotkeyItalic = flags["hotkey_italic"]
+              let rateTooltip = renderedText["rate_tooltip"],
+              let hotkeyPrefix = renderedText["hotkey_prefix"],
+              let hotkeyValue = renderedText["hotkey_value"],
+              let accessibilityTitle = renderedText["accessibility_title"],
+              let accessibilityHelp = renderedText["accessibility_help"],
+              let infoLabel = renderedText["info_label"],
+              let infoHelp = renderedText["info_help"],
+              let infoUrl = renderedText["info_url"],
+              let showLog = renderedText["show_log"],
+              let quit = renderedText["quit"],
+              let openMenu = renderedText["open_menu"],
+              let hoverClickingLabel = renderedText["hover_clicking_label"],
+              let hoverClickingValue = renderedText["hover_clicking_value"],
+              let hoverAccessibilityLabel = renderedText["hover_accessibility_label"],
+              let hoverAccessibilityValue = renderedText["hover_accessibility_value"],
+              let hoverHotkeyLabel = renderedText["hover_hotkey_label"],
+              let hoverHotkeyValue = renderedText["hover_hotkey_value"],
+              let hoverRateLabel = renderedText["hover_rate_label"],
+              let hoverRateValue = renderedText["hover_rate_value"],
+              let hoverLogLabel = renderedText["hover_log_label"],
+              let hoverVersionLabel = renderedText["hover_version_label"],
+              let hoverSiteLabel = renderedText["hover_site_label"],
+              let quitEnabled = renderedFlags["quit_enabled"],
+              let installed = renderedFlags["accessibility_installed"],
+              let capturing = renderedFlags["hotkey_capturing"],
+              let hotkeyItalic = renderedFlags["hotkey_italic"]
         else {
             emit(.rendererFailed)
             return
         }
+        let actionable = renderedFlags["accessibility_actionable"] ?? !installed
 
         guard let image = images[asset], let largeImage = images[previewAsset] else {
             emit(.rendererFailed)
@@ -897,12 +922,11 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
             stopCaptureMonitor()
         }
 
-        accessibilityInstalled = installed
         accessibilityButton.title = accessibilityTitle
         accessibilityButton.toolTip = accessibilityHelp
         accessibilityButton.setAccessibilityLabel(accessibilityTitle)
         accessibilityButton.setAccessibilityHelp(accessibilityHelp)
-        accessibilityButton.isEnabled = !installed
+        accessibilityButton.isEnabled = actionable
         accessibilityButton.contentTintColor = installed ? .systemGreen : .systemBlue
 
         infoItem.setAccessibilityLabel(infoLabel)
@@ -913,20 +937,23 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
         quitItem.title = quit
         quitItem.isEnabled = quitEnabled
 
+        let hoverLogValue = renderedText["hover_log_value"].flatMap { $0.isEmpty ? nil : $0 } ?? showLog
+        let hoverLogPath = renderedText["hover_log_path"].flatMap { $0.isEmpty ? nil : $0 }
+
         hoverRows = [
             StatusHoverRow(label: hoverClickingLabel, value: hoverClickingValue),
             StatusHoverRow(
                 label: hoverAccessibilityLabel,
                 value: hoverAccessibilityValue,
-                linkAction: installed ? nil : .installAccessibility
+                linkAction: actionable ? .installAccessibility : nil
             ),
             StatusHoverRow(label: hoverHotkeyLabel, value: hoverHotkeyValue),
             StatusHoverRow(label: hoverRateLabel, value: hoverRateValue),
             StatusHoverRow(
                 label: hoverLogLabel,
-                value: text["hover_log_value"] ?? showLog,
+                value: hoverLogValue,
                 linkAction: .showLog,
-                path: text["hover_log_path"]
+                path: hoverLogPath
             ),
             StatusHoverRow(label: hoverVersionLabel, value: version),
             StatusHoverRow(label: hoverSiteLabel, value: infoUrl, linkAction: .openInfo),
@@ -951,8 +978,8 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
             stopStatusHover()
         }
 
-        if flags["open_info"] == true {
-            guard infoUrl == "https://ai2ac.info", let url = URL(string: infoUrl) else {
+        if openInfoNow {
+            guard let url = URL(string: infoUrl), url.scheme == "https" else {
                 emit(.infoFailed)
                 return
             }

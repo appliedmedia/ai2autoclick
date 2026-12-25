@@ -1,10 +1,13 @@
 // scheduler.rs Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
-//! Deterministic click scheduler abstracting clock & emitter for zero-sleep unit tests.
+//! Deterministic click scheduler with lock-free click counting, bounded catch-up, and instant stop.
 
 use crate::contract::{Fault, MAX_CLICKS_PER_SEC_TENTHS, interval_for_rate};
 use ai2autoclick_native::clicker::ClickDevice;
 use std::{
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -143,9 +146,7 @@ impl ClickScheduler {
         Some(Duration::from_nanos(due.saturating_sub(now_nanos)))
     }
 
-    /// Emit all clicks due up to `now_nanos` (bounded per step to prevent runaway catch-up).
-    ///
-    /// Stops immediately on the first device fault and returns that fault.
+    /// Emit all virtual-time clicks due up to `now_nanos` for deterministic unit tests.
     pub fn poll_due(&mut self, now_nanos: u64, device: &dyn ClickDevice) -> Result<u64, Fault> {
         if !self.active {
             return Ok(0);
@@ -170,20 +171,67 @@ impl ClickScheduler {
         }
         Ok(emitted)
     }
+
+    /// Claim at most one real-time click slot, bounding catch-up forward to `now_nanos + step` when lagging.
+    ///
+    /// Returning `true` authorizes the caller to emit one click OUTSIDE the scheduler lock.
+    pub fn take_realtime_due(&mut self, now_nanos: u64) -> bool {
+        if !self.active {
+            return false;
+        }
+        let Some(interval) = interval_for_rate(self.rate_tenths) else {
+            self.next_due_nanos = None;
+            return false;
+        };
+        let Some(due) = self.next_due_nanos else {
+            return false;
+        };
+        if due > now_nanos {
+            return false;
+        }
+        let step = u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
+        let next = due.saturating_add(step);
+        // Bound catch-up: if real time jumped ahead (e.g. wake or stall), jump forward instead of bursting.
+        self.next_due_nanos = Some(if next <= now_nanos {
+            now_nanos.saturating_add(step)
+        } else {
+            next
+        });
+        true
+    }
+
+    /// Emit at most one due real-time click with bounded catch-up (testable helper matching live worker).
+    pub fn poll_due_realtime(
+        &mut self,
+        now_nanos: u64,
+        device: &dyn ClickDevice,
+    ) -> Result<u64, Fault> {
+        if !self.take_realtime_due(now_nanos) {
+            return Ok(0);
+        }
+        if let Err(fault) = device.emit_left_click() {
+            self.stop();
+            return Err(fault);
+        }
+        self.total_clicks += 1;
+        Ok(1)
+    }
 }
 
-/// Callback delivered when the live background click worker emits clicks or encounters a fault.
-pub type WorkerReport = Arc<dyn Fn(Result<(u64, u64), Fault>) + Send + Sync>;
+/// Callback invoked ONLY when the live background click worker encounters a device fault.
+pub type WorkerFaultReport = Arc<dyn Fn(Fault) + Send + Sync>;
 
 struct WorkerState {
     scheduler: ClickScheduler,
     stopping: bool,
 }
 
-/// Real-time background thread driving `ClickScheduler` with instant `Condvar` wakeups.
+/// Real-time background thread driving `ClickScheduler` with lock-free click counting and instant stop.
 pub struct LiveClickWorker {
     state: Arc<Mutex<WorkerState>>,
     wake: Arc<Condvar>,
+    active_flag: Arc<AtomicBool>,
+    click_count: Arc<AtomicU64>,
     clock: Arc<dyn Clock>,
     handle: Option<JoinHandle<()>>,
 }
@@ -194,15 +242,19 @@ impl LiveClickWorker {
         initial_rate_tenths: u32,
         clock: Arc<dyn Clock>,
         device: Arc<dyn ClickDevice>,
-        report: WorkerReport,
+        click_count: Arc<AtomicU64>,
+        on_fault: WorkerFaultReport,
     ) -> Result<Self, std::io::Error> {
         let state = Arc::new(Mutex::new(WorkerState {
             scheduler: ClickScheduler::new(initial_rate_tenths),
             stopping: false,
         }));
         let wake = Arc::new(Condvar::new());
+        let active_flag = Arc::new(AtomicBool::new(false));
         let thread_state = state.clone();
         let thread_wake = wake.clone();
+        let thread_active = active_flag.clone();
+        let thread_clicks = click_count.clone();
         let thread_clock = clock.clone();
         let handle = thread::Builder::new()
             .name("autoclick-scheduler".into())
@@ -224,13 +276,25 @@ impl LiveClickWorker {
                             guard = next;
                         }
                         Some(_) => {
-                            let outcome = guard.scheduler.poll_due(now, device.as_ref());
-                            let total = guard.scheduler.total_clicks();
+                            let due = guard.scheduler.take_realtime_due(now);
+                            // Release WorkerState lock BEFORE calling into OS click APIs.
                             drop(guard);
-                            match outcome {
-                                Ok(0) => {}
-                                Ok(_) => report(Ok((total, now / 1_000_000))),
-                                Err(fault) => report(Err(fault)),
+                            if due && thread_active.load(Ordering::Acquire) {
+                                match device.emit_left_click() {
+                                    Ok(()) => {
+                                        thread_clicks.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                    Err(fault) => {
+                                        thread_active.store(false, Ordering::Release);
+                                        {
+                                            let mut locked = thread_state
+                                                .lock()
+                                                .expect("scheduler worker poisoned");
+                                            locked.scheduler.stop();
+                                        }
+                                        on_fault(fault);
+                                    }
+                                }
                             }
                             guard = thread_state.lock().expect("scheduler worker poisoned");
                         }
@@ -240,6 +304,8 @@ impl LiveClickWorker {
         Ok(Self {
             state,
             wake,
+            active_flag,
+            click_count,
             clock,
             handle: Some(handle),
         })
@@ -247,13 +313,15 @@ impl LiveClickWorker {
 
     /// Start emitting clicks immediately on the worker thread.
     pub fn start(&self) {
+        self.active_flag.store(true, Ordering::Release);
         let mut guard = self.state.lock().expect("scheduler worker poisoned");
         guard.scheduler.start(self.clock.now_nanos());
         self.wake.notify_one();
     }
 
-    /// Stop emitting clicks immediately on the worker thread.
+    /// Stop emitting clicks immediately (sets atomic flag first so in-flight wakeups halt instantaneously).
     pub fn stop(&self) {
+        self.active_flag.store(false, Ordering::Release);
         let mut guard = self.state.lock().expect("scheduler worker poisoned");
         guard.scheduler.stop();
         self.wake.notify_one();
@@ -268,8 +336,14 @@ impl LiveClickWorker {
         self.wake.notify_one();
     }
 
-    /// Shut down and join the background worker thread cleanly.
+    /// Return current lock-free click count observed by this worker.
+    pub fn total_clicks(&self) -> u64 {
+        self.click_count.load(Ordering::Acquire)
+    }
+
+    /// Shut down and join the background worker thread cleanly (caller MUST NOT hold `OwnerState` lock).
     pub fn shutdown(&mut self) {
+        self.active_flag.store(false, Ordering::Release);
         {
             let mut guard = self.state.lock().expect("scheduler worker poisoned");
             guard.scheduler.stop();

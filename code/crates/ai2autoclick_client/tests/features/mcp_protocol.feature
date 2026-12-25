@@ -1,3 +1,4 @@
+# mcp_protocol.feature Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
 Feature: In-memory MCP JSON-RPC protocol
 
   Scenario: Initialize returns AI2AutoClick server metadata and protocol version
@@ -39,3 +40,4 @@ Feature: In-memory MCP JSON-RPC protocol
     Given an in-memory MCP service
     When the client calls unknown tool "not_a_tool"
     Then JSON-RPC returns a method not found error
+# end mcp_protocol.feature

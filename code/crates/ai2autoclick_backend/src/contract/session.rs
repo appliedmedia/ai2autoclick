@@ -56,15 +56,28 @@ pub struct ToggleClickingRequest {
     pub source: StartSource,
 }
 
-/// Request to change the click rate in tenths of a click per second.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClickRateUpdate {
-    /// Requested rate in tenths of a click per second (`0..=2000`; `0` pauses clicking).
-    pub clicks_per_sec_tenths: u32,
-    /// When true (UI controls), clamp out-of-range values; when false (MCP), reject with a fault.
-    #[serde(default)]
-    pub clamp: bool,
+/// Request to change the click rate (either numeric tenths or raw UI input parsed in Rust).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ClickRateUpdate {
+    /// Explicit tenths (`0..=2000`; `0` pauses clicking). When `clamp` is false (MCP), rejects out-of-range.
+    Tenths {
+        /// Requested rate in tenths of a click per second.
+        clicks_per_sec_tenths: u32,
+        /// Clamp out-of-range values when true; reject with a fault when false.
+        #[serde(default)]
+        clamp: bool,
+    },
+    /// Raw text submitted from the thin UI text field; Rust parses, clamps, and formats.
+    RawText {
+        /// Unparsed string from the numeric field.
+        raw: String,
+    },
+    /// Raw floating-point value from the thin UI stepper; Rust clamps and rounds to tenths.
+    StepperValue {
+        /// Stepper value in clicks per second.
+        value: f64,
+    },
 }
 
 /// Observed outcome of a click rate update.
@@ -113,14 +126,6 @@ pub struct OwnerClosed {
     pub session_id: EntityId,
     /// Latest converged Off revision.
     pub revision: u64,
-}
-
-/// Transport disconnection releases notification state, never admitted physical intent.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Abandoned {
-    /// At most the peer's 32 outstanding requests.
-    pub correlations: Vec<CorrelationId>,
 }
 
 /// Marker trait for remote controls permitted across the private IPC socket.

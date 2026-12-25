@@ -11,6 +11,7 @@ use cucumber::{World, given, then, when};
 struct UiWorld {
     state: UiProjectionState,
     rendered: Projection,
+    delta: Projection,
     before_accessibility: String,
     after_accessibility: String,
 }
@@ -185,6 +186,32 @@ fn accessibility_flip(world: &mut UiWorld) {
 fn assert_accessibility_flip(world: &mut UiWorld, before: String, after: String) {
     assert_eq!(world.before_accessibility, before);
     assert_eq!(world.after_accessibility, after);
+}
+
+#[when(expr = "status rate updates from {int} to {int} tenths and projection diffs")]
+fn diff_rate_change(world: &mut UiWorld, initial: u32, next: u32) {
+    let mut s1 = world.state.status.clone();
+    s1.clicks_per_sec_tenths = initial;
+    s1.clicks_per_sec = f64::from(initial) / 10.0;
+    world.state.apply_status(s1);
+    let first = world.state.render();
+
+    let mut s2 = world.state.status.clone();
+    s2.clicks_per_sec_tenths = next;
+    s2.clicks_per_sec = f64::from(next) / 10.0;
+    world.state.apply_status(s2);
+    let second = world.state.render();
+
+    world.delta = UiProjectionState::diff(&first, &second);
+}
+
+#[then(
+    expr = "the delta contains rate_value {string} and omits unchanged version and info_url keys"
+)]
+fn assert_delta(world: &mut UiWorld, expected: String) {
+    assert_eq!(world.delta.text.get("rate_value"), Some(&expected));
+    assert!(!world.delta.text.contains_key("version"));
+    assert!(!world.delta.text.contains_key("info_url"));
 }
 
 fn main() {

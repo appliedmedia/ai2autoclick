@@ -65,6 +65,7 @@ private func baseProjection(
     let flags: [String: Bool] = [
         "is_on": isOn,
         "accessibility_installed": installed,
+        "accessibility_actionable": !installed,
         "hotkey_capturing": capturing,
         "hotkey_italic": hotkeyItalic,
         "quit_enabled": true,
@@ -134,7 +135,7 @@ func runMenuBarContracts(assets: URL) throws {
         print("Given a rendered hover panel, When displayed and links activated, Then all 7 rows and Install/Log/Website links work")
     }
 
-    // 3. Clicks per sec x.y formatting, stepper 0.1 increment, clamping, and tooltip
+    // 3. Clicks per sec thin-UI raw input, stepper, Enter+end-editing deduplication, and delta rendering
     do {
         var intents: [NativeIntent] = []
         let controller = try MenuBarController(
@@ -148,22 +149,29 @@ func runMenuBarContracts(assets: URL) throws {
         try expect(controller.rateField.stringValue == "10.0", "rate field must render 10.0")
         try expect(controller.rateStepper.increment == 0.1, "stepper increment must be 0.1")
         try expect(controller.rateField.toolTip?.contains("0.0–200.0") == true, "rate tooltip must show 0.0–200.0")
-        controller.commitRateString("250.5")
-        guard case .setClicksPerSecTenths(let clampedHigh) = intents.last, clampedHigh == 2000 else {
-            throw MenuContractFailure.failed("values above 200.0 must clamp to 2000 tenths")
+
+        // Pressing Return then losing focus must emit exactly ONE .setClicksPerSecInput intent
+        controller.rateField.stringValue = "12.3"
+        controller.rateFieldCommitted()
+        controller.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification))
+        let inputCount = intents.filter { if case .setClicksPerSecInput(let raw) = $0 { return raw == "12.3" }; return false }.count
+        try expect(inputCount == 1, "Return followed by textDidEndEditing must emit exactly one rate input intent")
+
+        // Stepper change forwards raw floating-point value to Rust
+        controller.rateStepper.doubleValue = 15.6
+        controller.rateStepperChanged()
+        guard case .setClicksPerSecStepper(let stepVal) = intents.last, abs(stepVal - 15.6) < 0.001 else {
+            throw MenuContractFailure.failed("rateStepperChanged must emit setClicksPerSecStepper with stepper value")
         }
-        controller.commitRateString("-3.2")
-        guard case .setClicksPerSecTenths(let clampedLow) = intents.last, clampedLow == 0 else {
-            throw MenuContractFailure.failed("negative values must clamp to 0 tenths")
-        }
-        controller.commitRateString("12.3")
-        guard case .setClicksPerSecTenths(let exact) = intents.last, exact == 123 else {
-            throw MenuContractFailure.failed("12.3 must emit 123 tenths")
-        }
-        print("Given the Clicks per sec field and stepper, When values are entered or clamped, Then x.y formatting and 0.0..200.0 bounds hold")
+
+        // Delta projection update merges only changed keys onto existing rendered state
+        controller.render(text: ["rate_value": "15.6", "rate_tenths": "156"], flags: [:])
+        try expect(controller.rateField.stringValue == "15.6", "delta render must update rateField to 15.6")
+        try expect(controller.versionLine.stringValue == "v2026.12.24 (1)", "delta render must preserve unchanged version")
+        print("Given the Clicks per sec field and stepper, When edited, stepped, or delta-updated, Then raw intents deduplicate and render cleanly")
     }
 
-    // 4. Hotkey capture: enter capture, live modifiers, commit combo, Escape / click-away clear to italic (none)
+    // 4. Hotkey capture: live .flagsChanged, bare F6 strips implicit .function, commit, Escape/click-away/popoverWillClose clear, quit skips clear
     do {
         var intents: [NativeIntent] = []
         let controller = try MenuBarController(
@@ -187,7 +195,74 @@ func runMenuBarContracts(assets: URL) throws {
         try expect(controller.hotkeyButton.attributedTitle.string == "On/off key/combo: (press a key/combo to use)",
                    "capture button must display combined label and placeholder")
 
-        // Simulate Escape keyDown (keyCode 53) clearing hotkey
+        // Simulate .flagsChanged with Command + Shift held
+        if let modEvent = NSEvent.keyEvent(
+            with: .flagsChanged,
+            location: .zero,
+            modifierFlags: [.command, .shift],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 55
+        ) {
+            controller.handleCaptureEvent(modEvent)
+        }
+        guard case .updateHotkeyModifiers(let cmd, let ctrl, let shift, let opt, let fnKey) = intents.last,
+              cmd && !ctrl && shift && !opt && !fnKey else {
+            throw MenuContractFailure.failed("flagsChanged during capture must emit updateHotkeyModifiers")
+        }
+
+        // Simulate bare F6 keyDown where macOS sets implicit .function flag -> MUST emit fnKey == false!
+        if let f6 = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.function],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 97
+        ) {
+            controller.handleCaptureEvent(f6)
+        }
+        guard case .commitHotkeyCapture(let fCmd, let fCtrl, let fShift, let fOpt, let fFn, let fCode, let fLabel) = intents.last,
+              !fCmd && !fCtrl && !fShift && !fOpt && !fFn && fCode == 97 && fLabel == "F6" else {
+            throw MenuContractFailure.failed("bare F6 must strip macOS implicit .function flag and commit F6 with fnKey=false")
+        }
+
+        // Re-enter capture -> click outside hotkeyButton clears hotkey
+        controller.render(text: capText, flags: capFlags)
+        if let clickAway = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 2, y: 2),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1.0
+        ) {
+            controller.handleCaptureEvent(clickAway)
+        }
+        guard case .clearHotkeyCapture = intents.last else {
+            throw MenuContractFailure.failed("click-away outside hotkeyButton during capture must emit clearHotkeyCapture")
+        }
+
+        // Re-enter capture -> popoverWillClose clears hotkey
+        controller.render(text: capText, flags: capFlags)
+        controller.popoverWillClose(Notification(name: NSPopover.willCloseNotification))
+        guard case .clearHotkeyCapture = intents.last else {
+            throw MenuContractFailure.failed("popoverWillClose during capture must emit clearHotkeyCapture")
+        }
+
+        // Re-enter capture -> Escape clears hotkey
+        controller.render(text: capText, flags: capFlags)
         if let esc = NSEvent.keyEvent(
             with: .keyDown,
             location: .zero,
@@ -206,25 +281,15 @@ func runMenuBarContracts(assets: URL) throws {
             throw MenuContractFailure.failed("Escape during capture must emit clearHotkeyCapture")
         }
 
-        // Re-enter capture and commit ⌘⇧K
+        // Re-enter capture -> quit() MUST NOT emit spurious clearHotkeyCapture before .quit!
+        intents.removeAll()
         controller.render(text: capText, flags: capFlags)
-        if let combo = NSEvent.keyEvent(
-            with: .keyDown,
-            location: .zero,
-            modifierFlags: [.command, .shift],
-            timestamp: 0,
-            windowNumber: 0,
-            context: nil,
-            characters: "k",
-            charactersIgnoringModifiers: "k",
-            isARepeat: false,
-            keyCode: 40
-        ) {
-            controller.handleCaptureEvent(combo)
-        }
-        guard case .commitHotkeyCapture(let cmd, let ctrl, let shift, let opt, let fnKey, let code, let label) = intents.last,
-              cmd && !ctrl && shift && !opt && !fnKey && code == 40 && label == "K" else {
-            throw MenuContractFailure.failed("keyDown during capture must commit full combo")
+        controller.quit()
+        controller.popoverWillClose(Notification(name: NSPopover.willCloseNotification))
+        try expect(!intents.contains { if case .clearHotkeyCapture = $0 { return true }; return false },
+                   "quit() while capturing must not emit spurious clearHotkeyCapture")
+        guard case .quit = intents.last else {
+            throw MenuContractFailure.failed("quit() must emit .quit")
         }
 
         // Render cleared (none) state
@@ -232,10 +297,10 @@ func runMenuBarContracts(assets: URL) throws {
         controller.render(text: noneText, flags: noneFlags)
         try expect(controller.hotkeyButton.attributedTitle.string == "On/off key/combo: (none)",
                    "cleared hotkey must render (none)")
-        print("Given the On/off key/combo button, When capturing modifiers, committing, or clearing with Escape, Then all hotkey transitions hold")
+        print("Given the On/off key/combo button, When capturing flags, bare F6, click-away, popoverWillClose, Escape, or Quit, Then all hotkey transitions hold")
     }
 
-    // 5. Info (i) link, Accessibility Install/Installed states, and Read-only Log window Escape close
+    // 5. Info (i) link, Accessibility Install/Installed states, and Read-only Log window Escape keyCode 53 close
     do {
         var intents: [NativeIntent] = []
         var openedURLs: [URL] = []
@@ -249,7 +314,7 @@ func runMenuBarContracts(assets: URL) throws {
         let (infoText, infoFlags) = baseProjection(installed: false, openInfo: true)
         controller.render(text: infoText, flags: infoFlags)
         try expect(openedURLs.map(\.absoluteString) == ["https://ai2ac.info"],
-                   "info link must open https://ai2ac.info")
+                   "info link must open projected https://ai2ac.info")
         try expect(intents.contains { if case .infoOpened = $0 { return true }; return false },
                    "successful website open must emit infoOpened")
 
@@ -270,12 +335,24 @@ func runMenuBarContracts(assets: URL) throws {
         try expect(controller.logTextView?.isEditable == false, "log window must be read-only")
         try expect(controller.logTextView?.string.contains("Clicking:Session:Query:Begin") == true,
                    "log window must render readable log text")
-        if let logWindow = controller.logWindow {
-            _ = controller.windowShouldClose(logWindow)
+        if let logWindow = controller.logWindow,
+           let esc = NSEvent.keyEvent(
+               with: .keyDown,
+               location: .zero,
+               modifierFlags: [],
+               timestamp: 0,
+               windowNumber: logWindow.windowNumber,
+               context: nil,
+               characters: "\u{1B}",
+               charactersIgnoringModifiers: "\u{1B}",
+               isARepeat: false,
+               keyCode: 53
+           ) {
+            logWindow.sendEvent(esc)
         }
         try expect(intents.contains { if case .closeLog = $0 { return true }; return false },
-                   "closing log window must emit closeLog")
-        print("Given Accessibility, Info (i), and Log surfaces, When activated and closed, Then all native contracts pass")
+                   "Escape keyDown (keyCode 53) in log window must emit closeLog")
+        print("Given Accessibility, Info (i), and Log surfaces, When activated and Escape-closed, Then all native contracts pass")
     }
 }
 #endif

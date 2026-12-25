@@ -1,3 +1,4 @@
+# scheduler.feature Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
 Feature: Deterministic virtual-clock click scheduler
 
   Scenario: Idle scheduler emits zero clicks regardless of elapsed time
@@ -47,3 +48,10 @@ Feature: Deterministic virtual-clock click scheduler
     And the scheduler is started at 0ms
     When the scheduler polls at 0ms
     Then polling fails with "accessibility_required" and scheduler becomes inactive
+
+  Scenario: Real-time polling bounds catch-up after a long stall to a single click
+    Given a scheduler at 100 tenths
+    And the scheduler is started at 0ms
+    When virtual time jumps by 5000ms and real-time poll runs once
+    Then total clicks emitted is 1 and next wait is 100ms
+# end scheduler.feature

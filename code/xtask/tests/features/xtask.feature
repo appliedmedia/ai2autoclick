@@ -1,4 +1,5 @@
-Feature: AI2AutoClick xtask build, asset, and check invariants
+# xtask.feature Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
+Feature: AI2AutoClick xtask build, asset, signing, and isolation invariants
 
   Scenario: BuildVersion formats vYYYY.MM.DD (N), advances same-day, and resets next day
     When I advance BuildVersion across same-day and next-day dates
@@ -20,6 +21,15 @@ Feature: AI2AutoClick xtask build, asset, and check invariants
     When I validate a path containing parent directory segments
     Then safe path validation rejects it
 
-  Scenario: Signing identity resolver honors AI2AC_SIGN_IDENTITY override
+  Scenario: Bundle inventory includes ai2ac, ai2autoclick-mcp, Info.plist, LICENSE.txt, and 13 artwork files
     When I inspect the bundle inventory paths
     Then bundle paths include ai2ac, ai2autoclick-mcp, Info.plist, LICENSE.txt, and 13 artwork files
+
+  Scenario: Signing identity resolver honors AI2AC_SIGN_IDENTITY override
+    When I resolve the signing identity with AI2AC_SIGN_IDENTITY set to "-"
+    Then the resolved signing identity is "-"
+
+  Scenario: Cargo tree proves feature-isolated dependency boundaries across runtime crates
+    When I inspect cargo tree graphs for backend, native, and client profiles
+    Then default backend has zero dependencies and ffi/default client graphs exclude rmcp and tokio
+# end xtask.feature

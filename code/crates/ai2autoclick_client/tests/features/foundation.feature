@@ -1,3 +1,4 @@
+# foundation.feature Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
 Feature: AI2AutoClick core owner foundation
 
   Scenario: Owner starts off with default rate 10.0 and default hotkey
@@ -67,3 +68,28 @@ Feature: AI2AutoClick core owner foundation
     And clicking is started via the global hotkey
     When Quit is dispatched
     Then the owner status is off, the hotkey is unregistered, and OwnerClosed is observed
+
+  Scenario: Eighty-five thousand virtual clicks never exhaust action_id
+    Given an in-memory owner with Accessibility trusted
+    And the click rate is set to 2000 tenths
+    When clicking is started via MCP
+    And virtual time advances by 425000ms and scheduler steps
+    Then the owner records 85001 clicks and stops cleanly without action_id exhaustion
+
+  Scenario: Emergency stop halts clicking immediately
+    Given an in-memory owner with Accessibility trusted
+    And clicking is started via the global hotkey
+    When emergency stop is triggered
+    Then advancing virtual time by 500ms emits 0 clicks
+
+  Scenario: Failed hotkey registration keeps status and capture synchronized with OS registrar
+    Given an in-memory owner whose hotkey registrar rejects replacement shortcuts
+    When hotkey capture commits cmd plus shift plus "K"
+    Then status hotkey and capture active hotkey both remain synchronized as "⌃⌥C"
+
+  Scenario: Sticky error state recovers to off when Accessibility becomes trusted
+    Given an in-memory owner with Accessibility denied
+    When the global hotkey triggers
+    And Accessibility trust is granted and queried
+    Then the owner recovers from error to off with is_on false and only one error event was dispatched
+# end foundation.feature

@@ -19,8 +19,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Canonical completed-wave regression
-        env:
-          AI2AC_SIGN_IDENTITY: "-"
         run: cargo xtask check
       - name: Retain successful and failed check evidence
         if: always()

@@ -1,5 +1,5 @@
 // projection.rs Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
-//! Rust-owned UI text and flag projection; the Swift shell never folds domain state.
+//! Rust-owned UI text/flag projection and changed-section delta diffing (`P:A:facts_not_state`).
 
 use crate::{
     build_info,
@@ -73,6 +73,28 @@ impl UiProjectionState {
     /// Record a safe user-facing error from a canonical `Error::*::Raise` event.
     pub fn apply_fault(&mut self, fault: &Fault) {
         self.error = fault.message.clone();
+    }
+
+    /// Compute only the changed keys between `previous` and `next` for `P:A:facts_not_state` delta delivery.
+    pub fn diff(previous: &Projection, next: &Projection) -> Projection {
+        let mut text = HashMap::new();
+        for (key, value) in &next.text {
+            if previous.text.get(key) != Some(value) {
+                text.insert(key.clone(), value.clone());
+            }
+        }
+        for key in previous.text.keys() {
+            if !next.text.contains_key(key) {
+                text.insert(key.clone(), String::new());
+            }
+        }
+        let mut flags = HashMap::new();
+        for (key, value) in &next.flags {
+            if previous.flags.get(key) != Some(value) {
+                flags.insert(key.clone(), *value);
+            }
+        }
+        Projection { text, flags }
     }
 
     /// Render the complete text + flags projection consumed by `MenuBarController.swift`.
@@ -204,6 +226,7 @@ impl UiProjectionState {
 
         flags.insert("is_on".into(), self.status.is_on == Some(true));
         flags.insert("accessibility_installed".into(), trusted);
+        flags.insert("accessibility_actionable".into(), !trusted);
         flags.insert("hotkey_capturing".into(), self.capture.capturing);
         flags.insert("hotkey_italic".into(), hotkey_italic);
         flags.insert("quit_enabled".into(), !self.quitting);

@@ -4,8 +4,8 @@
 use ai2autoclick_client::{
     contract::{
         Accessibility, ClickRateUpdate, Clicking, Empty, Error, Fault, Hotkey,
-        HotkeyCapturePresentation, HotkeySpec, ModifierFlags, OwnerClosed, Settlement,
-        StartClickingRequest, StartSource, State, StopClickingRequest, StopSource,
+        HotkeyCaptureOutcome, HotkeyCapturePresentation, HotkeySpec, ModifierFlags, OwnerClosed,
+        Settlement, StartClickingRequest, StartSource, State, StopClickingRequest, StopSource,
     },
     runtime::{OwnerRuntime, RuntimeDeps},
     scheduler::VirtualClock,
@@ -65,10 +65,20 @@ impl ClickDevice for TestClickDevice {
 struct TestHotkeyRegistrar {
     active: Mutex<Option<HotkeySpec>>,
     callback: Mutex<Option<HotkeyCallback>>,
+    reject_replacements: AtomicBool,
 }
 
 impl HotkeyRegistrar for TestHotkeyRegistrar {
     fn register(&self, spec: Option<HotkeySpec>, on_trigger: HotkeyCallback) -> Result<(), Fault> {
+        if self.reject_replacements.load(Ordering::Acquire)
+            && self.active.lock().expect("lock").is_some()
+        {
+            return Err(Fault::new(
+                "hotkey_register_failed",
+                "Simulated OS shortcut conflict.",
+                true,
+            ));
+        }
         *self.active.lock().expect("lock") = spec.clone();
         *self.callback.lock().expect("lock") = spec.map(|_| on_trigger);
         Ok(())
@@ -77,6 +87,10 @@ impl HotkeyRegistrar for TestHotkeyRegistrar {
     fn unregister(&self) {
         *self.active.lock().expect("lock") = None;
         *self.callback.lock().expect("lock") = None;
+    }
+
+    fn active_hotkey(&self) -> Option<HotkeySpec> {
+        self.active.lock().expect("lock").clone()
     }
 }
 
@@ -98,6 +112,7 @@ struct FoundationWorld {
     last_settlement: Arc<Mutex<Option<Settlement>>>,
     last_capture: Arc<Mutex<Option<HotkeyCapturePresentation>>>,
     last_fault: Arc<Mutex<Option<Fault>>>,
+    error_events: Arc<AtomicUsize>,
     closed: Arc<Mutex<Option<OwnerClosed>>>,
 }
 
@@ -118,20 +133,25 @@ impl Default for FoundationWorld {
             last_settlement: Arc::new(Mutex::new(None)),
             last_capture: Arc::new(Mutex::new(None)),
             last_fault: Arc::new(Mutex::new(None)),
+            error_events: Arc::new(AtomicUsize::new(0)),
             closed: Arc::new(Mutex::new(None)),
         }
     }
 }
 
 impl FoundationWorld {
-    fn setup(&mut self, trusted: bool) {
+    fn setup(&mut self, trusted: bool, reject_hotkey_replacements: bool) {
         self.clock = Arc::new(VirtualClock::default());
         self.accessibility = Arc::new(TestAccessibility::new(trusted));
         self.clicks = Arc::new(TestClickDevice::default());
         self.registrar = Arc::new(TestHotkeyRegistrar::default());
+        self.registrar
+            .reject_replacements
+            .store(reject_hotkey_replacements, Ordering::Release);
         self.last_settlement = Arc::new(Mutex::new(None));
         self.last_capture = Arc::new(Mutex::new(None));
         self.last_fault = Arc::new(Mutex::new(None));
+        self.error_events = Arc::new(AtomicUsize::new(0));
         self.closed = Arc::new(Mutex::new(None));
 
         let gated = Arc::new(GatedClickDevice::new(
@@ -161,10 +181,18 @@ impl FoundationWorld {
                 *capture_slot.lock().expect("lock") = Some(capture);
             });
         let fault_slot = self.last_fault.clone();
+        let error_counter = self.error_events.clone();
         runtime
             .registry()
             .observe_action::<Error::Native::Accessibility::Raise>(move |fault, _| {
+                error_counter.fetch_add(1, Ordering::AcqRel);
                 *fault_slot.lock().expect("lock") = Some(fault);
+            });
+        let validation_counter = self.error_events.clone();
+        runtime
+            .registry()
+            .observe_action::<Error::Dispatch::Validation::Raise>(move |_, _| {
+                validation_counter.fetch_add(1, Ordering::AcqRel);
             });
         let closed_slot = self.closed.clone();
         runtime
@@ -183,12 +211,17 @@ impl FoundationWorld {
 
 #[given("an in-memory owner with Accessibility trusted")]
 fn owner_trusted(world: &mut FoundationWorld) {
-    world.setup(true);
+    world.setup(true, false);
 }
 
 #[given("an in-memory owner with Accessibility denied")]
 fn owner_denied(world: &mut FoundationWorld) {
-    world.setup(false);
+    world.setup(false, false);
+}
+
+#[given("an in-memory owner whose hotkey registrar rejects replacement shortcuts")]
+fn owner_rejecting_hotkey(world: &mut FoundationWorld) {
+    world.setup(true, true);
 }
 
 #[then(expr = "the owner status is off at rate 10.0 with hotkey {string}")]
@@ -266,7 +299,7 @@ fn set_rate(world: &mut FoundationWorld, tenths: u32) {
     world
         .runtime()
         .registry()
-        .emit::<Clicking::Rate::Set::Begin>(ClickRateUpdate {
+        .emit::<Clicking::Rate::Set::Begin>(ClickRateUpdate::Tenths {
             clicks_per_sec_tenths: tenths,
             clamp: false,
         });
@@ -295,7 +328,7 @@ fn ui_rate_update(world: &mut FoundationWorld, tenths: u32) {
     world
         .runtime()
         .registry()
-        .emit::<Clicking::Rate::Set::Begin>(ClickRateUpdate {
+        .emit::<Clicking::Rate::Set::Begin>(ClickRateUpdate::Tenths {
             clicks_per_sec_tenths: tenths,
             clamp: true,
         });
@@ -311,7 +344,7 @@ fn mcp_rate_update(world: &mut FoundationWorld, tenths: u32) {
     world
         .runtime()
         .registry()
-        .emit::<Clicking::Rate::Set::Begin>(ClickRateUpdate {
+        .emit::<Clicking::Rate::Set::Begin>(ClickRateUpdate::Tenths {
             clicks_per_sec_tenths: tenths,
             clamp: false,
         });
@@ -332,11 +365,11 @@ fn capture_modifiers(world: &mut FoundationWorld) {
     world
         .runtime()
         .registry()
-        .emit::<Hotkey::Capture::Mode::Begin>(Empty {});
+        .emit::<Hotkey::Capture::Shortcut::Begin>(Empty {});
     world
         .runtime()
         .registry()
-        .emit::<Hotkey::Capture::Modifiers::Update>(ModifierFlags {
+        .emit::<Hotkey::Capture::Shortcut::Progress>(ModifierFlags {
             cmd: true,
             shift: true,
             ..ModifierFlags::default()
@@ -356,14 +389,16 @@ fn capture_commit(world: &mut FoundationWorld, key: String) {
     world
         .runtime()
         .registry()
-        .emit::<Hotkey::Capture::Commit::End>(HotkeySpec {
-            cmd: true,
-            ctrl: false,
-            shift: true,
-            opt: false,
-            fn_key: false,
-            key_code: 40,
-            key_label: key,
+        .emit::<Hotkey::Capture::Shortcut::End>(HotkeyCaptureOutcome::Committed {
+            hotkey: HotkeySpec {
+                cmd: true,
+                ctrl: false,
+                shift: true,
+                opt: false,
+                fn_key: false,
+                key_code: 40,
+                key_label: key,
+            },
         });
 }
 
@@ -388,11 +423,11 @@ fn capture_clear(world: &mut FoundationWorld) {
     world
         .runtime()
         .registry()
-        .emit::<Hotkey::Capture::Mode::Begin>(Empty {});
+        .emit::<Hotkey::Capture::Shortcut::Begin>(Empty {});
     world
         .runtime()
         .registry()
-        .emit::<Hotkey::Capture::Clear::End>(Empty {});
+        .emit::<Hotkey::Capture::Shortcut::End>(HotkeyCaptureOutcome::Cleared);
 }
 
 #[then(expr = "the active hotkey is cleared and capture displays {string} in italics")]
@@ -446,6 +481,74 @@ fn assert_quit_complete(world: &mut FoundationWorld) {
     assert_eq!(world.runtime().status().is_on, Some(false));
     assert_eq!(*world.registrar.active.lock().expect("lock"), None);
     assert!(world.closed.lock().expect("lock").is_some());
+}
+
+#[when(expr = "virtual time advances by {int}ms and scheduler steps")]
+fn advance_large_and_step(world: &mut FoundationWorld, ms: u64) {
+    world.clock.advance(Duration::from_millis(ms));
+    let _ = world.runtime().step_scheduler().expect("step 85k clicks");
+}
+
+#[then(expr = "the owner records {int} clicks and stops cleanly without action_id exhaustion")]
+fn assert_large_clicks_and_stop(world: &mut FoundationWorld, expected: u64) {
+    assert_eq!(world.runtime().status().click_count, expected);
+    world
+        .runtime()
+        .registry()
+        .emit::<Clicking::Session::Stop::Begin>(StopClickingRequest {
+            source: StopSource::MenuBar,
+        });
+    let status = world.runtime().status();
+    assert_eq!(status.is_on, Some(false));
+    assert_eq!(status.click_count, expected);
+    assert_eq!(world.error_events.load(Ordering::Acquire), 0);
+}
+
+#[when("emergency stop is triggered")]
+fn trigger_emergency_stop(world: &mut FoundationWorld) {
+    world.runtime().emergency_stop();
+}
+
+#[then(expr = "status hotkey and capture active hotkey both remain synchronized as {string}")]
+fn assert_hotkey_sync_on_failure(world: &mut FoundationWorld, expected: String) {
+    assert_eq!(
+        world
+            .runtime()
+            .status()
+            .hotkey
+            .as_ref()
+            .map(HotkeySpec::display)
+            .as_deref(),
+        Some(expected.as_str())
+    );
+    let capture = world.last_capture.lock().expect("lock");
+    assert_eq!(
+        capture
+            .as_ref()
+            .and_then(|c| c.active_hotkey.as_ref())
+            .map(HotkeySpec::display)
+            .as_deref(),
+        Some(expected.as_str())
+    );
+}
+
+#[when("Accessibility trust is granted and queried")]
+fn grant_and_query_accessibility(world: &mut FoundationWorld) {
+    world.accessibility.trusted.store(true, Ordering::Release);
+    world
+        .runtime()
+        .registry()
+        .emit::<Accessibility::Trust::Query::Begin>(Empty {});
+}
+
+#[then(
+    "the owner recovers from error to off with is_on false and only one error event was dispatched"
+)]
+fn assert_recovered_single_error(world: &mut FoundationWorld) {
+    let status = world.runtime().status();
+    assert_eq!(status.state, State::Off);
+    assert_eq!(status.is_on, Some(false));
+    assert_eq!(world.error_events.load(Ordering::Acquire), 1);
 }
 
 fn main() {

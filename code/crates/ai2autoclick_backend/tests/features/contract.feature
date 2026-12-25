@@ -1,3 +1,4 @@
+# contract.feature Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
 Feature: AI2AutoClick domain contract invariants
 
   Scenario: Default owner status starts off with default rate and hotkey
@@ -55,3 +56,16 @@ Feature: AI2AutoClick domain contract invariants
   Scenario: MCP tool output schema exposes all canonical status fields
     When I generate the MCP tool output schema
     Then the schema requires status, error, clicks_per_sec_tenths, hotkey, accessibility_trusted, and click_count
+
+  Scenario: Build id parsing encodes 30000 plus daily revision into genus format
+    When I encode a control envelope with build version "v2026.12.24 (5)"
+    Then the envelope genus includes build id 30005 and passes current validation
+
+  Scenario: Rust UI click rate parser clamps out-of-range strings and preserves fallback on invalid text
+    When I parse UI click rate strings "250.5", "-3.2", "12.3", and "abc" with fallback 100
+    Then the parsed UI tenths are 2000, 0, 123, and 100
+
+  Scenario: IPC admission accepts OwnerControl and rejects non-OwnerControl actions
+    When I submit an inadmissible Quit envelope to admit_ipc
+    Then admit_ipc rejects it with "inadmissible_action"
+# end contract.feature

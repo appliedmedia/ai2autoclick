@@ -21,7 +21,7 @@
 
 use super::{
     ActionJournal, Clicking, Empty, EntityId, Error, Fault, IdGeneration, LOG_MEMORY_LIMIT, Log,
-    LogLocation, LogSnapshot, is_valid_moment,
+    LogLocation, LogSnapshot, OwnerControl, is_valid_moment,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -91,25 +91,14 @@ impl KvEnvelope {
         Ok(())
     }
 
-    /// Attribute diagnostics to a known action type without exposing its route key.
-    pub fn attributed<A: Action>(&self, mut fault: Fault) -> Fault {
-        if self.prefix().is_ok_and(|prefix| prefix == route::<A>()) {
-            fault.failed_genus = self
-                .0
-                .get("_genus")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-        }
-        fault
-    }
-
     /// Extract an opaque request token without exposing any route component.
     pub fn correlation(&self) -> Result<CorrelationId, Fault> {
         self.prefix()?;
         let value = self.0["_genus"].as_str().expect("validated above");
-        let parts: Vec<_> = value.rsplitn(4, ':').collect();
+        let parts: Vec<_> = value.rsplitn(5, ':').collect();
         Ok(CorrelationId {
-            subject: EntityId::try_from(parts[2].to_owned()).expect("validated above"),
+            subject: EntityId::try_from(parts[3].to_owned()).expect("validated above"),
+            build_id: parts[2].parse().expect("validated above"),
             action: parts[1].parse().expect("validated above"),
             root: self.root()?,
         })
@@ -142,16 +131,17 @@ impl KvEnvelope {
             .ok_or_else(|| {
                 Fault::new("invalid_envelope", "Action correlation is missing.", true)
             })?;
-        let mut parts = value.rsplitn(4, ':');
+        let mut parts = value.rsplitn(5, ':');
         let instance = parts.next().and_then(|v| v.parse::<u64>().ok());
         let action = parts.next().and_then(|v| v.parse::<u32>().ok());
+        let build_id = parts.next().and_then(|v| v.parse::<u32>().ok());
         let subject = parts
             .next()
             .and_then(|v| EntityId::try_from(v.to_owned()).ok());
         let prefix = parts.next();
         let root = self.root()?;
-        match (prefix, subject, action, instance) {
-            (Some(prefix), Some(_), Some(20001..=99999), Some(10001..))
+        match (prefix, subject, build_id, action, instance) {
+            (Some(prefix), Some(_), Some(30000..=39999), Some(20001..=99999), Some(10001..))
                 if instance != Some(u64::MAX)
                     && if root.is_some() {
                         prefix.split(':').count() == 4
@@ -208,9 +198,10 @@ impl KvEnvelope {
         map.insert(
             "_genus".into(),
             Value::String(format!(
-                "{}:{}:{}:{}",
+                "{}:{}:{}:{}:{}",
                 route::<A>(),
                 chain.subject,
+                chain.build_id,
                 chain.action,
                 chain.instance,
             )),
@@ -239,12 +230,12 @@ impl ReadableLogFormatter {
         let prefix = envelope.prefix()?;
         Ok(match id.root {
             Some(root) => format!(
-                "{sequence}  {prefix}  [registry {registry}, root {root}, action {}, instance {instance}]\n",
-                id.action
+                "{sequence}  {prefix}  [registry {registry}, root {root}, build {}, action {}, instance {instance}]\n",
+                id.build_id, id.action
             ),
             None => format!(
-                "{sequence}  legacy {prefix}  [registry {registry}, legacy action {}, instance {instance}]\n",
-                id.action
+                "{sequence}  legacy {prefix}  [registry {registry}, build {}, legacy action {}, instance {instance}]\n",
+                id.build_id, id.action
             ),
         })
     }
@@ -261,6 +252,7 @@ pub trait ObservationSink: Send + Sync {
 #[serde(deny_unknown_fields)]
 pub struct CorrelationId {
     subject: EntityId,
+    build_id: u32,
     action: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root: Option<NonZeroU64>,
@@ -278,6 +270,7 @@ impl<A: Action> PreparedAction<A> {
     pub fn correlation(&self) -> CorrelationId {
         CorrelationId {
             subject: self.chain.subject.clone(),
+            build_id: self.chain.build_id,
             action: self.chain.action,
             root: self.chain.root,
         }
@@ -299,6 +292,7 @@ impl std::error::Error for StartupError {}
 #[derive(Clone)]
 struct Chain {
     subject: EntityId,
+    build_id: u32,
     action: u32,
     root: Option<NonZeroU64>,
     instance: u64,
@@ -332,6 +326,7 @@ pub struct RegistryBuilder {
     handlers: HashMap<String, Registration>,
     required: HashSet<TypeId>,
     journal: Option<Arc<dyn ActionJournal>>,
+    build_id: Option<u32>,
 }
 
 #[derive(Default)]
@@ -371,6 +366,11 @@ impl RegistryBuilder {
     /// Configure the first append observer; absent means an explicitly ephemeral host/test bus.
     pub fn journal(&mut self, journal: Arc<dyn ActionJournal>) {
         self.journal = Some(journal);
+    }
+
+    /// Configure the `P:ID:genus_form` daily build identifier (`30000..=39999`, default `30000`).
+    pub fn build_id(&mut self, build_id: u32) {
+        self.build_id = Some(build_id.clamp(30000, 39999));
     }
 
     /// Require a typed collaborator at build time.
@@ -461,6 +461,7 @@ impl RegistryBuilder {
             .journal
             .as_ref()
             .map(|_| Arc::new(DispatchSignal::default()));
+        let build_id = self.build_id.unwrap_or(30000);
         let registry = Registry(Arc::new(Mutex::new(Inner {
             handlers: self.handlers,
             observers: BTreeMap::new(),
@@ -472,10 +473,12 @@ impl RegistryBuilder {
             dispatch: dispatch.clone(),
             counters: HashMap::new(),
             subject: subject.clone(),
+            build_id,
             next_root: 1,
             draining: false,
             error_chain: Chain {
                 subject,
+                build_id,
                 action: 20001,
                 root: NonZeroU64::new(1),
                 instance: 10001,
@@ -503,6 +506,7 @@ struct Inner {
     dispatch: Option<Arc<DispatchSignal>>,
     counters: HashMap<String, u32>,
     subject: EntityId,
+    build_id: u32,
     next_root: u64,
     draining: bool,
     error_chain: Chain,
@@ -609,63 +613,52 @@ impl Registry {
         self.enqueue::<A>(prepared.payload, prepared.chain);
     }
 
-    /// Admit an external control envelope, never a forged native completion or projected state.
-    pub fn emit_envelope(&self, envelope: KvEnvelope) {
-        if let Err(fault) = self.admit(envelope) {
-            self.root_fault(fault);
-        }
+    /// Encode an outbound IPC `OwnerControl` envelope directly without dispatching an unregistered local command.
+    pub fn encode_control<C: OwnerControl>(
+        &self,
+        payload: C::Payload,
+    ) -> Result<(CorrelationId, KvEnvelope), Fault> {
+        let chain = self.root_chain::<C>()?;
+        let correlation = CorrelationId {
+            subject: chain.subject.clone(),
+            build_id: chain.build_id,
+            action: chain.action,
+            root: chain.root,
+        };
+        let envelope = KvEnvelope::make::<C>(&payload, &chain)?;
+        Ok((correlation, envelope))
     }
 
-    /// Receive authenticated owner observations; this cannot admit a remote command.
-    pub fn receive_owner(&self, envelope: KvEnvelope) {
-        let result = (|| {
-            envelope.validate_current()?;
-            let value = envelope.0["_genus"].as_str().expect("validated above");
-            let parts: Vec<_> = value.rsplitn(4, ':').collect();
-            let chain = Chain {
-                subject: EntityId::try_from(parts[2].to_owned()).expect("validated above"),
-                action: parts[1].parse().expect("validated above"),
-                root: envelope.root()?,
-                instance: parts[0].parse().expect("validated above"),
-                next_instance: Arc::new(Mutex::new(parts[0].parse().expect("validated above"))),
-            };
-            macro_rules! receive {
-                ($action:ty) => {
-                    if let Some(payload) = envelope.payload::<$action>()? {
-                        self.enqueue::<$action>(payload, chain);
-                        return Ok(());
-                    }
-                };
+    /// Admit an external IPC `OwnerControl` envelope strictly against the 4 remote control types.
+    ///
+    /// Returns the admitted correlation token, or dispatches `Error::Ipc::Protocol::Raise` and returns `Err`.
+    pub fn admit_ipc(&self, envelope: KvEnvelope) -> Result<CorrelationId, Fault> {
+        match self.admit(envelope) {
+            Ok(correlation) => Ok(correlation),
+            Err(fault) => {
+                self.ipc_fault(fault.clone());
+                Err(fault)
             }
-            receive!(Clicking::Session::Request::End);
-            receive!(Clicking::Session::Snapshot::Update);
-            receive!(Error::Native::Click::Raise);
-            receive!(Error::Native::Hotkey::Raise);
-            receive!(Error::Native::Accessibility::Raise);
-            receive!(Error::Dispatch::Validation::Raise);
-            receive!(Error::Ipc::Protocol::Raise);
-            receive!(Error::Log::Storage::Raise);
-            Err(Fault::new(
-                "inadmissible_observation",
-                "The owner sent an invalid observation.",
-                true,
-            ))
-        })();
-        if let Err(fault) = result {
-            self.root_fault(fault);
         }
     }
 
-    fn admit(&self, envelope: KvEnvelope) -> Result<(), Fault> {
+    fn admit(&self, envelope: KvEnvelope) -> Result<CorrelationId, Fault> {
         envelope.validate_current()?;
         let value = envelope.0["_genus"].as_str().expect("validated above");
-        let parts: Vec<_> = value.rsplitn(4, ':').collect();
+        let parts: Vec<_> = value.rsplitn(5, ':').collect();
         let chain = Chain {
-            subject: EntityId::try_from(parts[2].to_owned()).expect("validated above"),
+            subject: EntityId::try_from(parts[3].to_owned()).expect("validated above"),
+            build_id: parts[2].parse().expect("validated above"),
             action: parts[1].parse().expect("validated above"),
             root: envelope.root()?,
             instance: parts[0].parse().expect("validated above"),
             next_instance: Arc::new(Mutex::new(parts[0].parse().expect("validated above"))),
+        };
+        let correlation = CorrelationId {
+            subject: chain.subject.clone(),
+            build_id: chain.build_id,
+            action: chain.action,
+            root: chain.root,
         };
         macro_rules! admit_control {
             ($action:ty) => {
@@ -674,7 +667,7 @@ impl Registry {
                     fault
                 })? {
                     self.enqueue::<$action>(payload, chain);
-                    return Ok(());
+                    return Ok(correlation);
                 }
             };
         }
@@ -682,11 +675,9 @@ impl Registry {
         admit_control!(Clicking::Session::Stop::Begin);
         admit_control!(Clicking::Session::Query::Begin);
         admit_control!(Clicking::Rate::Set::Begin);
-        admit_control!(Clicking::Session::Quit::Begin);
-        admit_control!(Log::History::Query::Begin);
         let mut fault = Fault::new(
             "inadmissible_action",
-            "This seam accepts controls and native log queries, not native outcomes.",
+            "Local IPC accepts only OwnerControl actions (Query, Start, Stop, Rate::Set).",
             true,
         );
         if self
@@ -723,11 +714,24 @@ impl Registry {
         inner.next_root = root;
         Ok(Chain {
             subject: inner.subject.clone(),
+            build_id: inner.build_id,
             action,
             root: NonZeroU64::new(root),
             instance: 10001,
             next_instance: Arc::new(Mutex::new(10001)),
         })
+    }
+
+    fn ipc_fault(&self, fault: Fault) {
+        let chain = {
+            let inner = self.0.lock().expect("Actions queue poisoned");
+            inner.error_chain.continued()
+        };
+        if let Some(chain) = chain {
+            self.enqueue::<Error::Ipc::Protocol::Raise>(fault, chain);
+        } else if let Ok(prepared) = self.root_chain::<Error::Ipc::Protocol::Raise>() {
+            self.enqueue::<Error::Ipc::Protocol::Raise>(fault, prepared);
+        }
     }
 
     fn root_fault(&self, fault: Fault) {
@@ -903,6 +907,7 @@ impl Emitter {
     pub fn correlation(&self) -> CorrelationId {
         CorrelationId {
             subject: self.chain.subject.clone(),
+            build_id: self.chain.build_id,
             action: self.chain.action,
             root: self.chain.root,
         }

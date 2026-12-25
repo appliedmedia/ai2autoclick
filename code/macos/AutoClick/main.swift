@@ -80,8 +80,14 @@ final class AutoClickApplication: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        controller?.suspendStatusHoverForQuit()
+        host = nil
+    }
+
     func finishTermination() {
         controller?.suspendStatusHoverForQuit()
+        host = nil
         terminationApproved = true
         if terminationPending {
             reply(true)

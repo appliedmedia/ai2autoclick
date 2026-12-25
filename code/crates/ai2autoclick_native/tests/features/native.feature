@@ -1,3 +1,4 @@
+# native.feature Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
 Feature: Native macOS OS seam contracts
 
   Scenario: Gated click device blocks clicks when Accessibility is untrusted
@@ -10,23 +11,21 @@ Feature: Native macOS OS seam contracts
     When the gated click device emits a left click
     Then exactly 1 synthetic click is delivered without error
 
-  Scenario: Accessibility trust query never triggers an interactive prompt
-    Given Accessibility trust is denied
-    When non-prompting trust is checked twice
-    Then the prompt counter remains 0
+  Scenario: Real SystemAccessibility non-prompting probe completes without panicking
+    When the real SystemAccessibility non-prompting trust probe runs
+    Then it returns a boolean trust observation without prompting
 
-  Scenario: Explicit Accessibility Install invokes the prompt exactly once
-    Given Accessibility trust is denied
-    When explicit Accessibility prompt is requested
-    Then the prompt counter is 1
+  Scenario: Real SystemHotkeyRegistrar rejects an empty key label before clearing active state
+    When the real SystemHotkeyRegistrar receives an invalid empty hotkey label
+    Then registration fails with "invalid_hotkey" and active hotkey remains none
 
-  Scenario: Hotkey registrar registers, replaces, and clears shortcuts cleanly
-    When I register the default hotkey, replace it with an fn-key combo, and clear it
-    Then the registrar records the default hotkey, the fn-key combo, and then none
+  Scenario: Real SystemHotkeyRegistrar clears cleanly to none and unregisters without error
+    When the real SystemHotkeyRegistrar clears to none and unregisters
+    Then active hotkey is none
 
-  Scenario: Hotkey trigger invokes the registered callback
-    When I register the default hotkey and simulate a trigger
-    Then the callback count is 1
+  Scenario: Real runtime_directory resolves a private per-session ai2autoclick path
+    When the real macOS runtime_directory helper runs
+    Then it returns an absolute path containing "ai2autoclick-"
 
   Scenario: Readable log path formats AI2AutoClick filename under Library Logs
     When I format a readable log path for a fixed UTC instant
@@ -35,3 +34,4 @@ Feature: Native macOS OS seam contracts
   Scenario: LaunchServices rejects a relative or non-app bundle path
     When I attempt to launch a non-app path
     Then bundle launch fails with "owner_bundle_invalid"
+# end native.feature

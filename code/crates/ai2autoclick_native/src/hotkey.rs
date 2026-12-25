@@ -1,5 +1,5 @@
 // hotkey.rs Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
-//! Global hotkey registration via Carbon `RegisterEventHotKey` and `CGEventTap` for `fn_key`.
+//! Global hotkey registration via main-thread Carbon `RegisterEventHotKey` and `CGEventTap` for `fn_key`.
 
 use ai2autoclick_backend::contract::{Fault, HotkeySpec};
 use std::sync::Arc;
@@ -7,18 +7,20 @@ use std::sync::Arc;
 /// Callback invoked on native hotkey press.
 pub type HotkeyCallback = Arc<dyn Fn() + Send + Sync>;
 
-/// Platform boundary for registering, replacing, or clearing the global on/off hotkey.
+/// Platform boundary for registering, replacing, inspecting, or clearing the global on/off hotkey.
 pub trait HotkeyRegistrar: Send + Sync {
     /// Register `spec` or clear the current registration when `spec` is `None`.
     fn register(&self, spec: Option<HotkeySpec>, on_trigger: HotkeyCallback) -> Result<(), Fault>;
     /// Unregister any active global hotkey immediately.
     fn unregister(&self);
+    /// Return the shortcut actually registered with the OS right now, or `None` when unregistered.
+    fn active_hotkey(&self) -> Option<HotkeySpec>;
 }
 
-/// Real macOS global hotkey registrar supporting Carbon shortcuts and `fn_key` event taps.
+/// Real macOS global hotkey registrar serializing Carbon FFI onto the main thread and retaining tap runloops.
 #[cfg(target_os = "macos")]
 pub struct SystemHotkeyRegistrar {
-    inner: std::sync::Mutex<macos::ActiveHotkey>,
+    inner: std::sync::Mutex<macos::RegistrarState>,
 }
 
 #[cfg(target_os = "macos")]
@@ -33,7 +35,7 @@ impl SystemHotkeyRegistrar {
     /// Create a registrar with no active shortcut until configured by the owner.
     pub fn new() -> Self {
         Self {
-            inner: std::sync::Mutex::new(macos::ActiveHotkey::None),
+            inner: std::sync::Mutex::new(macos::RegistrarState::default()),
         }
     }
 }
@@ -48,24 +50,57 @@ impl Drop for SystemHotkeyRegistrar {
 #[cfg(target_os = "macos")]
 impl HotkeyRegistrar for SystemHotkeyRegistrar {
     fn register(&self, spec: Option<HotkeySpec>, on_trigger: HotkeyCallback) -> Result<(), Fault> {
-        let mut active = self.inner.lock().expect("hotkey registrar poisoned");
-        active.clear();
+        if let Some(ref candidate) = spec {
+            candidate.validate()?;
+        }
+        let mut state = self.inner.lock().expect("hotkey registrar poisoned");
+        let previous = state.clear();
         let Some(spec) = spec else {
             return Ok(());
         };
-        spec.validate()?;
-        if spec.fn_key {
-            *active = macos::register_fn_tap(spec, on_trigger)?;
+        let registered = if spec.fn_key {
+            macos::register_fn_tap(spec.clone(), on_trigger.clone())
         } else {
-            *active = macos::register_carbon(spec, on_trigger)?;
+            macos::register_carbon(spec.clone(), on_trigger.clone())
+        };
+        match registered {
+            Ok(active) => {
+                state.active = active;
+                state.spec = Some(spec);
+                state.callback = Some(on_trigger);
+                Ok(())
+            }
+            Err(fault) => {
+                // Attempt to restore the previous OS registration so failed updates never silently drop it.
+                if let Some((prev_spec, prev_cb)) = previous {
+                    let restored = if prev_spec.fn_key {
+                        macos::register_fn_tap(prev_spec.clone(), prev_cb.clone())
+                    } else {
+                        macos::register_carbon(prev_spec.clone(), prev_cb.clone())
+                    };
+                    if let Ok(active) = restored {
+                        state.active = active;
+                        state.spec = Some(prev_spec);
+                        state.callback = Some(prev_cb);
+                    }
+                }
+                Err(fault)
+            }
         }
-        Ok(())
     }
 
     fn unregister(&self) {
-        if let Ok(mut active) = self.inner.lock() {
-            active.clear();
-        }
+        let taken = {
+            let Ok(mut state) = self.inner.lock() else {
+                return;
+            };
+            state.take_active()
+        };
+        taken.clear();
+    }
+
+    fn active_hotkey(&self) -> Option<HotkeySpec> {
+        self.inner.lock().ok().and_then(|state| state.spec.clone())
     }
 }
 
@@ -74,10 +109,11 @@ mod macos {
     use super::HotkeyCallback;
     use ai2autoclick_backend::contract::{Fault, HotkeySpec};
     use core_foundation::{
-        base::CFRelease,
+        base::{CFRelease, CFRetain},
         runloop::{
             CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRef, CFRunLoopRemoveSource,
-            CFRunLoopRun, CFRunLoopSourceRef, CFRunLoopStop, kCFRunLoopCommonModes,
+            CFRunLoopRunInMode, CFRunLoopSourceRef, CFRunLoopStop, kCFRunLoopCommonModes,
+            kCFRunLoopDefaultMode,
         },
     };
     use std::{
@@ -106,6 +142,7 @@ mod macos {
     const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
     const K_CG_EVENT_KEY_DOWN: u32 = 10;
     const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+    const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
     const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
     const K_CG_KEYBOARD_EVENT_AUTOREPEAT: u32 = 8;
 
@@ -134,6 +171,55 @@ mod macos {
     type EventHotKeyRef = *mut c_void;
     type CFMachPortRef = *mut c_void;
     type CGEventRef = *mut c_void;
+
+    unsafe extern "C" {
+        fn pthread_main_np() -> libc::c_int;
+        static _dispatch_main_q: c_void;
+        fn dispatch_sync_f(
+            queue: *mut c_void,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void),
+        );
+    }
+
+    /// Execute `work` synchronously on the macOS main thread to serialize all Carbon Event Manager FFI.
+    fn run_on_main_thread<F, R>(work: F) -> R
+    where
+        F: FnOnce() -> R + Send,
+        R: Send,
+    {
+        if unsafe { pthread_main_np() } != 0 {
+            return work();
+        }
+        struct Payload<F, R> {
+            work: Option<F>,
+            output: Option<R>,
+        }
+        unsafe extern "C" fn trampoline<F, R>(ctx: *mut c_void)
+        where
+            F: FnOnce() -> R + Send,
+            R: Send,
+        {
+            let payload = unsafe { &mut *(ctx as *mut Payload<F, R>) };
+            if let Some(work) = payload.work.take() {
+                payload.output = Some(work());
+            }
+        }
+        let mut payload = Payload {
+            work: Some(work),
+            output: None,
+        };
+        unsafe {
+            dispatch_sync_f(
+                (&raw const _dispatch_main_q).cast_mut(),
+                (&raw mut payload).cast(),
+                trampoline::<F, R>,
+            );
+        }
+        payload
+            .output
+            .expect("main-queue dispatch must produce result")
+    }
 
     #[link(name = "Carbon", kind = "framework")]
     unsafe extern "C" {
@@ -209,17 +295,19 @@ mod macos {
 
     impl CarbonRegistration {
         fn unregister(self) {
-            unsafe {
-                if !self.hotkey_ref.is_null() {
-                    let _ = UnregisterEventHotKey(self.hotkey_ref);
+            let reg = self;
+            run_on_main_thread(move || unsafe {
+                let reg = reg;
+                if !reg.hotkey_ref.is_null() {
+                    let _ = UnregisterEventHotKey(reg.hotkey_ref);
                 }
-                if !self.handler_ref.is_null() {
-                    let _ = RemoveEventHandler(self.handler_ref);
+                if !reg.handler_ref.is_null() {
+                    let _ = RemoveEventHandler(reg.handler_ref);
                 }
-                if !self.context.is_null() {
-                    drop(Box::from_raw(self.context));
+                if !reg.context.is_null() {
+                    drop(Box::from_raw(reg.context));
                 }
-            }
+            });
         }
     }
 
@@ -239,7 +327,9 @@ mod macos {
             return event;
         }
         let ctx = unsafe { &*(user_data as *const TapContext) };
-        if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
+        if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+            || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+        {
             unsafe { CGEventTapEnable(ctx.port, true) };
             return event;
         }
@@ -282,18 +372,23 @@ mod macos {
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
+            if !self.runloop.0.is_null() {
+                unsafe { CFRelease(self.runloop.0.cast()) };
+            }
         }
     }
 
+    #[derive(Default)]
     pub(super) enum ActiveHotkey {
+        #[default]
         None,
         Carbon(CarbonRegistration),
         FnTap(FnTapRegistration),
     }
 
     impl ActiveHotkey {
-        pub(super) fn clear(&mut self) {
-            match std::mem::replace(self, Self::None) {
+        pub(super) fn clear(self) {
+            match self {
                 Self::None => {}
                 Self::Carbon(reg) => reg.unregister(),
                 Self::FnTap(reg) => reg.unregister(),
@@ -301,86 +396,111 @@ mod macos {
         }
     }
 
+    #[derive(Default)]
+    pub(super) struct RegistrarState {
+        pub(super) active: ActiveHotkey,
+        pub(super) spec: Option<HotkeySpec>,
+        pub(super) callback: Option<HotkeyCallback>,
+    }
+
+    impl RegistrarState {
+        pub(super) fn clear(&mut self) -> Option<(HotkeySpec, HotkeyCallback)> {
+            let active = std::mem::take(&mut self.active);
+            active.clear();
+            let spec = self.spec.take();
+            let cb = self.callback.take();
+            spec.zip(cb)
+        }
+
+        pub(super) fn take_active(&mut self) -> ActiveHotkey {
+            self.spec = None;
+            self.callback = None;
+            std::mem::take(&mut self.active)
+        }
+    }
+
     pub(super) fn register_carbon(
         spec: HotkeySpec,
         callback: HotkeyCallback,
     ) -> Result<ActiveHotkey, Fault> {
-        let mut modifiers = 0_u32;
-        if spec.cmd {
-            modifiers |= CMD_KEY;
-        }
-        if spec.shift {
-            modifiers |= SHIFT_KEY;
-        }
-        if spec.opt {
-            modifiers |= OPTION_KEY;
-        }
-        if spec.ctrl {
-            modifiers |= CONTROL_KEY;
-        }
-        let target = unsafe { GetApplicationEventTarget() };
-        if target.is_null() {
-            return Err(Fault::new(
-                "hotkey_target_unavailable",
-                "Application event target is unavailable for hotkey registration.",
-                true,
-            ));
-        }
-        let context = Box::into_raw(Box::new(CarbonContext { callback }));
-        let event_type = EventTypeSpec {
-            event_class: K_EVENT_CLASS_KEYBOARD,
-            event_kind: K_EVENT_HOT_KEY_PRESSED,
-        };
-        let mut handler_ref: EventHandlerRef = ptr::null_mut();
-        let status = unsafe {
-            InstallEventHandler(
-                target,
-                carbon_handler,
-                1,
-                &event_type,
-                context.cast(),
-                &mut handler_ref,
-            )
-        };
-        if status != 0 || handler_ref.is_null() {
-            unsafe { drop(Box::from_raw(context)) };
-            return Err(Fault::new(
-                "hotkey_handler_failed",
-                "Could not install macOS hotkey handler.",
-                true,
-            ));
-        }
-        let hotkey_id = EventHotKeyID {
-            signature: SIGNATURE_AIAC,
-            id: HOTKEY_ID,
-        };
-        let mut hotkey_ref: EventHotKeyRef = ptr::null_mut();
-        let status = unsafe {
-            RegisterEventHotKey(
-                u32::from(spec.key_code),
-                modifiers,
-                hotkey_id,
-                target,
-                0,
-                &mut hotkey_ref,
-            )
-        };
-        if status != 0 || hotkey_ref.is_null() {
-            unsafe {
-                let _ = RemoveEventHandler(handler_ref);
-                drop(Box::from_raw(context));
+        run_on_main_thread(move || {
+            let mut modifiers = 0_u32;
+            if spec.cmd {
+                modifiers |= CMD_KEY;
             }
-            return Err(Fault::new(
-                "hotkey_register_failed",
-                "Could not register global hotkey with macOS.",
-                true,
-            ));
-        }
-        Ok(ActiveHotkey::Carbon(CarbonRegistration {
-            hotkey_ref,
-            handler_ref,
-            context,
-        }))
+            if spec.shift {
+                modifiers |= SHIFT_KEY;
+            }
+            if spec.opt {
+                modifiers |= OPTION_KEY;
+            }
+            if spec.ctrl {
+                modifiers |= CONTROL_KEY;
+            }
+            let target = unsafe { GetApplicationEventTarget() };
+            if target.is_null() {
+                return Err(Fault::new(
+                    "hotkey_target_unavailable",
+                    "Application event target is unavailable for hotkey registration.",
+                    true,
+                ));
+            }
+            let context = Box::into_raw(Box::new(CarbonContext { callback }));
+            let event_type = EventTypeSpec {
+                event_class: K_EVENT_CLASS_KEYBOARD,
+                event_kind: K_EVENT_HOT_KEY_PRESSED,
+            };
+            let mut handler_ref: EventHandlerRef = ptr::null_mut();
+            let status = unsafe {
+                InstallEventHandler(
+                    target,
+                    carbon_handler,
+                    1,
+                    &event_type,
+                    context.cast(),
+                    &mut handler_ref,
+                )
+            };
+            if status != 0 || handler_ref.is_null() {
+                unsafe { drop(Box::from_raw(context)) };
+                return Err(Fault::new(
+                    "hotkey_handler_failed",
+                    "Could not install macOS hotkey handler.",
+                    true,
+                ));
+            }
+            let hotkey_id = EventHotKeyID {
+                signature: SIGNATURE_AIAC,
+                id: HOTKEY_ID,
+            };
+            let mut hotkey_ref: EventHotKeyRef = ptr::null_mut();
+            let status = unsafe {
+                RegisterEventHotKey(
+                    u32::from(spec.key_code),
+                    modifiers,
+                    hotkey_id,
+                    target,
+                    0,
+                    &mut hotkey_ref,
+                )
+            };
+            if status != 0 || hotkey_ref.is_null() {
+                unsafe {
+                    let _ = RemoveEventHandler(handler_ref);
+                    drop(Box::from_raw(context));
+                }
+                return Err(Fault::new(
+                    "hotkey_register_failed",
+                    "Could not register global hotkey with macOS.",
+                    true,
+                ));
+            }
+            Ok(ActiveHotkey::Carbon(CarbonRegistration {
+                hotkey_ref,
+                handler_ref,
+                context,
+            }))
+        })
     }
 
     pub(super) fn register_fn_tap(
@@ -435,12 +555,14 @@ mod macos {
                 }
                 let runloop = unsafe { CFRunLoopGetCurrent() };
                 unsafe {
+                    CFRetain(runloop.cast());
                     CFRunLoopAddSource(runloop, source, kCFRunLoopCommonModes);
                     CGEventTapEnable(port, true);
                 }
                 let _ = ready_tx.send(Ok(SendRunLoop(runloop)));
-                if !thread_stopping.load(Ordering::Acquire) {
-                    unsafe { CFRunLoopRun() };
+                // Bounded runloop slices prevent lost-wakeup races between stopping and runloop entry.
+                while !thread_stopping.load(Ordering::Acquire) {
+                    unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0) };
                 }
                 unsafe {
                     CGEventTapEnable(port, false);

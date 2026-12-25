@@ -102,7 +102,7 @@ impl OwnerAdapter {
             }
             Control::SetClickRate {
                 clicks_per_sec_tenths,
-            } => connection.send_control::<Clicking::Rate::Set::Begin>(ClickRateUpdate {
+            } => connection.send_control::<Clicking::Rate::Set::Begin>(ClickRateUpdate::Tenths {
                 clicks_per_sec_tenths,
                 clamp: false,
             }),

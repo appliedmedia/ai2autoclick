@@ -166,6 +166,24 @@ fn assert_fault_stops(world: &mut SchedulerWorld, code: String) {
     assert!(!world.scheduler.is_active());
 }
 
+#[when(expr = "virtual time jumps by {int}ms and real-time poll runs once")]
+fn realtime_jump_poll(world: &mut SchedulerWorld, ms: u64) {
+    world.clock.advance(Duration::from_millis(ms));
+    world
+        .scheduler
+        .poll_due_realtime(world.clock.now_nanos(), &world.device)
+        .expect("real-time poll ok");
+}
+
+#[then(expr = "total clicks emitted is {int} and next wait is {int}ms")]
+fn assert_bounded_catchup(world: &mut SchedulerWorld, expected: u64, wait_ms: u64) {
+    assert_eq!(world.scheduler.total_clicks(), expected);
+    assert_eq!(
+        world.scheduler.wait_duration(world.clock.now_nanos()),
+        Some(Duration::from_millis(wait_ms))
+    );
+}
+
 fn main() {
     futures::executor::block_on(SchedulerWorld::run("tests/features/scheduler.feature"));
 }

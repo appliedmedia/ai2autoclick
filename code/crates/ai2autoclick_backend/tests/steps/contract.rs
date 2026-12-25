@@ -6,7 +6,8 @@ use ai2autoclick_backend::{
         Clicking, ControlResult, DEFAULT_CLICKS_PER_SEC_TENTHS, Empty, HotkeyCapturePresentation,
         HotkeySpec, IdGeneration, KvEnvelope, MAX_CLICKS_PER_SEC_TENTHS, ModifierFlags,
         ObservationSink, ReadableLogFormatter, RegistryBuilder, State, Status,
-        format_clicks_per_sec, interval_for_rate, is_valid_moment, parse_mcp_clicks_per_sec,
+        format_clicks_per_sec, interval_for_rate, is_valid_moment, parse_build_id,
+        parse_mcp_clicks_per_sec, parse_ui_click_rate_input,
     },
     mcp::{tool_output, tool_output_schema},
 };
@@ -32,6 +33,9 @@ struct ContractWorld {
     log_line: String,
     schema: Option<Map<String, Value>>,
     capture_states: Vec<(String, bool)>,
+    encoded_genus: String,
+    ui_rate_tenths: Vec<u32>,
+    ipc_admit_error: Option<String>,
 }
 
 #[when("I inspect the default off status")]
@@ -257,7 +261,7 @@ fn validate_bad_moment(world: &mut ContractWorld, leaf: String) {
     let subject =
         IdGeneration::next_id::<Clicking::Session::Query::Begin>(&Empty {}).expect("subject id");
     let raw = json!({
-        "_genus": format!("Clicking:Session:Query:{leaf}:{subject}:20001:10001"),
+        "_genus": format!("Clicking:Session:Query:{leaf}:{subject}:30000:20001:10001"),
         "_root": 2
     });
     let envelope: KvEnvelope = serde_json::from_value(raw).expect("envelope shape");
@@ -328,8 +332,73 @@ fn format_log_line(world: &mut ContractWorld) {
 fn assert_log_line(world: &mut ContractWorld) {
     assert!(world.log_line.contains("Clicking:Session:Query:Begin"));
     assert!(world.log_line.contains("registry 1"));
+    assert!(world.log_line.contains("build 30000"));
     assert!(world.log_line.contains("action 20001"));
     assert!(world.log_line.contains("instance 10001"));
+}
+
+#[when(expr = "I encode a control envelope with build version {string}")]
+fn encode_with_build(world: &mut ContractWorld, version: String) {
+    let mut builder = RegistryBuilder::default();
+    builder.build_id(parse_build_id(&version));
+    let bus = builder.build().expect("build bus");
+    let (_, envelope) = bus
+        .encode_control::<Clicking::Session::Query::Begin>(Empty {})
+        .expect("encode control");
+    envelope.validate_current().expect("valid current envelope");
+    let value = serde_json::to_value(&envelope).expect("json");
+    world.encoded_genus = value["_genus"].as_str().expect("genus str").to_owned();
+}
+
+#[then(expr = "the envelope genus includes build id {int} and passes current validation")]
+fn assert_build_id(world: &mut ContractWorld, build_id: u32) {
+    assert!(
+        world
+            .encoded_genus
+            .contains(&format!(":{build_id}:20001:10001")),
+        "unexpected genus: {}",
+        world.encoded_genus
+    );
+}
+
+#[when(
+    expr = "I parse UI click rate strings {string}, {string}, {string}, and {string} with fallback {int}"
+)]
+fn parse_ui_rates(
+    world: &mut ContractWorld,
+    a: String,
+    b: String,
+    c: String,
+    d: String,
+    fallback: u32,
+) {
+    world.ui_rate_tenths = [a, b, c, d]
+        .iter()
+        .map(|s| parse_ui_click_rate_input(s, fallback))
+        .collect();
+}
+
+#[then(expr = "the parsed UI tenths are {int}, {int}, {int}, and {int}")]
+fn assert_ui_rates(world: &mut ContractWorld, a: u32, b: u32, c: u32, d: u32) {
+    assert_eq!(world.ui_rate_tenths, vec![a, b, c, d]);
+}
+
+#[when("I submit an inadmissible Quit envelope to admit_ipc")]
+fn submit_quit_to_ipc(world: &mut ContractWorld) {
+    let bus = RegistryBuilder::default().build().expect("build bus");
+    let subject =
+        IdGeneration::next_id::<Clicking::Session::Quit::Begin>(&Empty {}).expect("subject id");
+    let raw = json!({
+        "_genus": format!("Clicking:Session:Quit:Begin:{subject}:30000:20001:10001"),
+        "_root": 2
+    });
+    let env: KvEnvelope = serde_json::from_value(raw).expect("env");
+    world.ipc_admit_error = bus.admit_ipc(env).err().map(|f| f.fault_code);
+}
+
+#[then(expr = "admit_ipc rejects it with {string}")]
+fn assert_admit_ipc_error(world: &mut ContractWorld, code: String) {
+    assert_eq!(world.ipc_admit_error.as_deref(), Some(code.as_str()));
 }
 
 #[when("I generate the MCP tool output schema")]

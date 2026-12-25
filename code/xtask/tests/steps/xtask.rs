@@ -1,5 +1,5 @@
 // xtask.rs Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
-//! Fast in-memory Cucumber unit tests for `code/xtask`.
+//! Cucumber tests for `code/xtask` build version, signing resolver, bundle inventory, and dependency isolation.
 
 #[allow(dead_code)]
 #[path = "../../src/assets.rs"]
@@ -13,7 +13,9 @@ mod check;
 
 use build::version::BuildVersion;
 use cucumber::{World, then, when};
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path, process::Command, sync::Mutex};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Default, World)]
 struct XtaskWorld {
@@ -25,6 +27,8 @@ struct XtaskWorld {
     traversal_rejected: bool,
     bundle_count: usize,
     has_required_bundle_entries: bool,
+    resolved_identity: String,
+    isolation_passed: bool,
 }
 
 #[when("I advance BuildVersion across same-day and next-day dates")]
@@ -106,6 +110,87 @@ fn inspect_bundle(world: &mut XtaskWorld) {
 fn assert_bundle(world: &mut XtaskWorld) {
     assert!(world.has_required_bundle_entries);
     assert_eq!(world.bundle_count, 19);
+}
+
+#[when(expr = "I resolve the signing identity with AI2AC_SIGN_IDENTITY set to {string}")]
+fn resolve_signing_with_override(world: &mut XtaskWorld, override_val: String) {
+    let _guard = ENV_LOCK.lock().expect("env lock poisoned");
+    let previous = std::env::var_os("AI2AC_SIGN_IDENTITY");
+    // SAFETY: serialized under ENV_LOCK while no other thread mutates AI2AC_SIGN_IDENTITY.
+    unsafe { std::env::set_var("AI2AC_SIGN_IDENTITY", &override_val) };
+    world.resolved_identity = build::resolve_signing_identity();
+    match previous {
+        Some(value) => unsafe { std::env::set_var("AI2AC_SIGN_IDENTITY", value) },
+        None => unsafe { std::env::remove_var("AI2AC_SIGN_IDENTITY") },
+    }
+}
+
+#[then(expr = "the resolved signing identity is {string}")]
+fn assert_resolved_identity(world: &mut XtaskWorld, expected: String) {
+    assert_eq!(world.resolved_identity, expected);
+}
+
+fn tree_packages(root: &Path, package: &str, features: &str) -> BTreeSet<String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut cmd = Command::new(cargo);
+    cmd.current_dir(root).args([
+        "tree",
+        "--locked",
+        "-p",
+        package,
+        "--no-default-features",
+        "--edges",
+        "normal",
+        "--prefix",
+        "none",
+        "--format",
+        "{p}",
+    ]);
+    if !features.is_empty() {
+        cmd.args(["--features", features]);
+    }
+    let output = cmd.output().expect("run cargo tree");
+    assert!(
+        output.status.success(),
+        "cargo tree failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+        .collect()
+}
+
+#[when("I inspect cargo tree graphs for backend, native, and client profiles")]
+fn inspect_cargo_trees(world: &mut XtaskWorld) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("repo root");
+    let backend_default = tree_packages(&root, "ai2autoclick_backend", "");
+    let backend_contract = tree_packages(&root, "ai2autoclick_backend", "contract");
+    let native_default = tree_packages(&root, "ai2autoclick_native", "");
+    let client_default = tree_packages(&root, "ai2autoclick_client", "");
+    let client_ffi = tree_packages(&root, "ai2autoclick_client", "ffi");
+    let client_mcp = tree_packages(&root, "ai2autoclick_client", "mcp");
+
+    let forbidden = ["rmcp", "tokio", "tokio-util", "axum", "sqlx"];
+    let clean = |pkgs: &BTreeSet<String>| forbidden.iter().all(|f| !pkgs.contains(*f));
+
+    world.isolation_passed = backend_default == BTreeSet::from(["ai2autoclick_backend".into()])
+        && clean(&backend_contract)
+        && clean(&native_default)
+        && clean(&client_default)
+        && clean(&client_ffi)
+        && client_mcp.contains("rmcp")
+        && !client_mcp.contains("uniffi");
+}
+
+#[then(
+    "default backend has zero dependencies and ffi/default client graphs exclude rmcp and tokio"
+)]
+fn assert_isolation(world: &mut XtaskWorld) {
+    assert!(world.isolation_passed);
 }
 
 fn main() {

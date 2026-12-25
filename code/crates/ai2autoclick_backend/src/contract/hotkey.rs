@@ -134,6 +134,19 @@ pub struct HotkeyConfigured {
     pub registered: bool,
 }
 
+/// Terminal outcome for an interactive hotkey capture session (`Hotkey::Capture::Shortcut::End`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HotkeyCaptureOutcome {
+    /// User pressed a regular key or key combination to bind.
+    Committed {
+        /// Captured shortcut specification.
+        hotkey: HotkeySpec,
+    },
+    /// User clicked away, lost focus, or pressed Escape to clear the shortcut.
+    Cleared,
+}
+
 /// Rust-owned state for the interactive hotkey capture control.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

@@ -53,6 +53,9 @@ impl HotkeyRegistrar for NoopHotkey {
         Ok(())
     }
     fn unregister(&self) {}
+    fn active_hotkey(&self) -> Option<HotkeySpec> {
+        None
+    }
 }
 
 struct RecordingLauncher {
@@ -79,7 +82,9 @@ struct E2eWorld {
     launcher: Option<Arc<RecordingLauncher>>,
     results: Vec<ControlResult>,
     is_on_offline_result: Option<ControlResult>,
+    is_on_unsafe_result: Option<ControlResult>,
     is_on_launches: usize,
+    unsafe_launches: usize,
     turn_on_launches: usize,
 }
 
@@ -182,13 +187,27 @@ fn assert_socket_roundtrip(world: &mut E2eWorld) {
 #[when("the owner handles a rate update and query")]
 fn owner_disk_actions(world: &mut E2eWorld) {
     let registry = world.server.as_ref().expect("server").runtime().registry();
-    registry.emit::<Clicking::Rate::Set::Begin>(ClickRateUpdate {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let prepared = registry
+        .prepare::<Clicking::Session::Query::Begin>(Empty {})
+        .expect("prepare query");
+    let expected = prepared.correlation();
+    let tx_slot = std::sync::Mutex::new(Some(tx));
+    registry.observe_action::<Clicking::Session::Request::End>(move |settlement, _| {
+        if settlement.correlation == expected {
+            if let Some(sender) = tx_slot.lock().expect("lock").take() {
+                let _ = sender.send(());
+            }
+        }
+    });
+    registry.emit::<Clicking::Rate::Set::Begin>(ClickRateUpdate::Tenths {
         clicks_per_sec_tenths: 75,
         clamp: false,
     });
-    registry.emit::<Clicking::Session::Query::Begin>(Empty {});
-    // Wait briefly for the persistent dispatch thread to flush the journal.
-    std::thread::sleep(std::time::Duration::from_millis(80));
+    registry.emit_prepared(prepared);
+    // Wait deterministically for the persistent journal dispatch thread to settle our query.
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("query settlement observed after journal flush");
 }
 
 #[then("actions.journal and the readable _ai2ac.log exist on disk with mode 0600 and valid lines")]
@@ -219,7 +238,9 @@ fn offline_dir(world: &mut E2eWorld) {
     world.temp = Some(temp);
 }
 
-#[when("the client calls is_on without an owner and then calls turn_on")]
+#[when(
+    "the client calls is_on without an owner, then hits a non-socket error path, and then calls turn_on offline"
+)]
 async fn call_offline_is_on_and_turn_on(world: &mut E2eWorld) {
     let launcher = world.launcher.as_ref().expect("launcher").clone();
     let adapter = OwnerAdapter::for_owner(
@@ -228,6 +249,13 @@ async fn call_offline_is_on_and_turn_on(world: &mut E2eWorld) {
     );
     world.is_on_offline_result = Some(adapter.call(Control::IsOn).await.expect("offline is_on"));
     world.is_on_launches = launcher.calls.load(Ordering::Acquire);
+
+    let sock = world.runtime_dir.join("owner.sock");
+    fs::write(&sock, b"not-a-socket").expect("write fake sock");
+    world.is_on_unsafe_result = Some(adapter.call(Control::IsOn).await.expect("unsafe is_on"));
+    world.unsafe_launches = launcher.calls.load(Ordering::Acquire);
+    fs::remove_file(&sock).expect("remove fake sock");
+
     let _ = adapter
         .call(Control::TurnOn {
             clicks_per_sec_tenths: None,
@@ -236,12 +264,22 @@ async fn call_offline_is_on_and_turn_on(world: &mut E2eWorld) {
     world.turn_on_launches = launcher.calls.load(Ordering::Acquire);
 }
 
-#[then("is_on returned off with 0 launches and turn_on invoked the launcher once")]
+#[then(
+    "offline is_on returned off with 0 launches, unsafe socket returned status None with 0 launches, and offline turn_on invoked the launcher once"
+)]
 fn assert_discovery_no_launch(world: &mut E2eWorld) {
-    let res = world.is_on_offline_result.as_ref().expect("is_on result");
-    assert_eq!(res.status.as_ref().and_then(|s| s.is_on), Some(false));
-    assert_eq!(res.error, None);
+    let offline = world.is_on_offline_result.as_ref().expect("is_on result");
+    assert_eq!(offline.status.as_ref().and_then(|s| s.is_on), Some(false));
+    assert_eq!(offline.error, None);
     assert_eq!(world.is_on_launches, 0);
+
+    let unsafe_res = world.is_on_unsafe_result.as_ref().expect("unsafe result");
+    assert_eq!(unsafe_res.status, None);
+    assert_eq!(
+        unsafe_res.error.as_ref().map(|e| e.fault_code.as_str()),
+        Some("ipc_unsafe_socket")
+    );
+    assert_eq!(world.unsafe_launches, 0);
     assert_eq!(world.turn_on_launches, 1);
 }
 

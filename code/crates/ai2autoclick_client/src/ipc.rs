@@ -1,18 +1,17 @@
 // ipc.rs Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
-//! Private same-user owner Unix socket IPC; discovery never launches an offline owner.
+//! Private same-user owner Unix socket IPC; offline discovery never launches and real errors surface explicitly.
 
 use crate::{
     action_log::FileJournal,
     contract::{
-        Action, Clicking, ControlResult, CorrelationId, Empty, Fault, KvEnvelope, ObservationSink,
-        OwnerControl, OwnerLocation, PreparedAction, Registry, RegistryBuilder, StartupError,
-        Status,
+        Clicking, ControlResult, CorrelationId, Empty, Fault, KvEnvelope, ObservationSink,
+        OwnerControl, OwnerLocation, Registry, RegistryBuilder, StartupError, Status,
     },
     runtime::{OwnerRuntime, RuntimeDeps},
 };
 use ai2autoclick_native::launch::OwnerLauncher;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
     mem,
@@ -184,18 +183,55 @@ fn socket_address(path: &Path) -> io::Result<libc::sockaddr_un> {
     Ok(address)
 }
 
-fn connect_once(path: &Path, uid: u32) -> io::Result<UnixStream> {
-    let metadata = fs::symlink_metadata(path)?;
+enum ConnectOutcome {
+    Connected(UnixStream),
+    Offline,
+    Error(Fault),
+}
+
+fn connect_once(path: &Path, uid: u32) -> ConnectOutcome {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return ConnectOutcome::Offline,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return ConnectOutcome::Error(Fault::new(
+                "ipc_permission_denied",
+                "Permission denied accessing the owner socket.",
+                false,
+            ));
+        }
+        Err(error) => {
+            return ConnectOutcome::Error(Fault::new(
+                "ipc_connect_failed",
+                &format!("Cannot inspect owner socket ({:?}).", error.kind()),
+                true,
+            ));
+        }
+    };
     if !metadata.file_type().is_socket() || metadata.uid() != uid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "socket path is not an owned Unix socket",
+        return ConnectOutcome::Error(Fault::new(
+            "ipc_unsafe_socket",
+            "Owner socket path is not a private socket owned by the current user.",
+            false,
         ));
     }
-    let address = socket_address(path)?;
+    let address = match socket_address(path) {
+        Ok(address) => address,
+        Err(_) => {
+            return ConnectOutcome::Error(Fault::new(
+                "ipc_invalid_socket_path",
+                "Owner socket path is invalid.",
+                false,
+            ));
+        }
+    };
     let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     if fd < 0 {
-        return Err(io::Error::last_os_error());
+        return ConnectOutcome::Error(Fault::new(
+            "ipc_socket_failed",
+            "Cannot create local IPC socket.",
+            true,
+        ));
     }
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     let _ = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
@@ -207,25 +243,51 @@ fn connect_once(path: &Path, uid: u32) -> io::Result<UnixStream> {
         )
     };
     if rc != 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        return match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ConnectOutcome::Offline,
+            io::ErrorKind::PermissionDenied => ConnectOutcome::Error(Fault::new(
+                "ipc_permission_denied",
+                "Permission denied connecting to the owner socket.",
+                false,
+            )),
+            _ => ConnectOutcome::Error(Fault::new(
+                "ipc_connect_failed",
+                &format!("Cannot connect to owner socket ({:?}).", error.kind()),
+                true,
+            )),
+        };
     }
     let mut stream = unsafe { UnixStream::from_raw_fd(fd.as_raw_fd()) };
     mem::forget(fd);
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    validate_peer(&stream, uid)
-        .map_err(|fault| io::Error::new(io::ErrorKind::PermissionDenied, fault.message))?;
-    stream.write_all(WIRE_PREFACE)?;
-    stream.flush()?;
-    let mut reply = [0_u8; 4];
-    stream.read_exact(&mut reply)?;
-    if &reply != WIRE_PREFACE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid owner wire preface",
+    if stream.set_read_timeout(Some(IO_TIMEOUT)).is_err()
+        || stream.set_write_timeout(Some(IO_TIMEOUT)).is_err()
+    {
+        return ConnectOutcome::Error(Fault::new(
+            "ipc_socket_config_failed",
+            "Cannot configure local IPC timeouts.",
+            true,
         ));
     }
-    Ok(stream)
+    if let Err(fault) = validate_peer(&stream, uid) {
+        return ConnectOutcome::Error(fault);
+    }
+    if stream.write_all(WIRE_PREFACE).is_err() || stream.flush().is_err() {
+        return ConnectOutcome::Error(Fault::new(
+            "ipc_handshake_failed",
+            "Could not send owner IPC handshake.",
+            true,
+        ));
+    }
+    let mut reply = [0_u8; 4];
+    if stream.read_exact(&mut reply).is_err() || &reply != WIRE_PREFACE {
+        return ConnectOutcome::Error(Fault::new(
+            "ipc_handshake_failed",
+            "Owner IPC handshake did not match.",
+            true,
+        ));
+    }
+    ConnectOutcome::Connected(stream)
 }
 
 /// Running single-instance owner bound to a private login-session lock and Unix socket.
@@ -242,7 +304,17 @@ impl OwnerServer {
     pub fn bind(
         location: OwnerLocation,
         readable_log: Result<PathBuf, Fault>,
+        deps: RuntimeDeps,
+    ) -> Result<Self, StartupError> {
+        Self::bind_with_observer(location, readable_log, deps, None)
+    }
+
+    /// Bind the owner server, attaching `initial_observer` before startup actions emit.
+    pub fn bind_with_observer(
+        location: OwnerLocation,
+        readable_log: Result<PathBuf, Fault>,
         mut deps: RuntimeDeps,
+        initial_observer: Option<Arc<dyn ObservationSink>>,
     ) -> Result<Self, StartupError> {
         ensure_private_dir(&location.directory, location.uid)
             .map_err(|fault| StartupError(fault.message))?;
@@ -269,10 +341,17 @@ impl OwnerServer {
             .map_err(|fault| StartupError(fault.message))?;
             deps.journal = Some(Arc::new(journal));
         }
-        let runtime = OwnerRuntime::start(deps)?;
+        let runtime = OwnerRuntime::start_with_observer(deps, initial_observer)?;
         let socket_path = location.directory.join("owner.sock");
-        if socket_path.exists() {
-            let _ = fs::remove_file(&socket_path);
+        // Unlink unconditionally (ignoring NotFound) so stale sockets and dangling symlinks are removed.
+        match fs::remove_file(&socket_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(StartupError(format!(
+                    "cannot remove stale owner socket: {error}"
+                )));
+            }
         }
         let listener = UnixListener::bind(&socket_path)
             .map_err(|error| StartupError(format!("cannot bind owner socket: {error}")))?;
@@ -393,15 +472,27 @@ fn handle_peer(
     while !stopping.load(Ordering::Acquire) {
         match read_frame(&mut stream) {
             Ok(Some(envelope)) => {
-                if let Ok(correlation) = envelope.correlation() {
-                    let mut set = tracked.lock().expect("peer tracked poisoned");
-                    if set.len() < MAX_OUTSTANDING {
-                        set.insert(correlation);
-                    } else {
-                        continue;
-                    }
+                // Check capacity BEFORE admitting; only insert into tracked after admit_ipc succeeds!
+                let at_capacity =
+                    tracked.lock().expect("peer tracked poisoned").len() >= MAX_OUTSTANDING;
+                if at_capacity {
+                    continue;
                 }
-                registry.emit_envelope(envelope);
+                let Ok(correlation) = envelope.correlation() else {
+                    let _ = registry.admit_ipc(envelope);
+                    continue;
+                };
+                tracked
+                    .lock()
+                    .expect("peer tracked poisoned")
+                    .insert(correlation.clone());
+                if registry.admit_ipc(envelope).is_err() {
+                    // Remove rejected correlation so invalid frames never leak tracked slots.
+                    tracked
+                        .lock()
+                        .expect("peer tracked poisoned")
+                        .remove(&correlation);
+                }
             }
             Ok(None) => break,
             Err(error)
@@ -423,7 +514,6 @@ pub struct OwnerConnection {
     location: OwnerLocation,
     launcher: Arc<dyn OwnerLauncher>,
     local_registry: Registry,
-    pending: Arc<Mutex<HashMap<CorrelationId, std::sync::mpsc::Sender<ControlResult>>>>,
     stream: Mutex<Option<UnixStream>>,
 }
 
@@ -438,7 +528,6 @@ impl OwnerConnection {
             location,
             launcher,
             local_registry,
-            pending: Arc::new(Mutex::new(HashMap::new())),
             stream: Mutex::new(None),
         })
     }
@@ -447,37 +536,64 @@ impl OwnerConnection {
         self.location.directory.join("owner.sock")
     }
 
-    /// Query an already-running owner if present; NEVER launches the app when offline.
+    /// Query an already-running owner if present; returns `Status::off()` ONLY when offline (never launches).
+    ///
+    /// Live permission, peer-identity, handshake, or protocol failures surface explicitly with `status: None`.
     pub fn query_without_launch(&self) -> ControlResult {
         let path = self.socket_path();
-        let Ok(mut stream) = connect_once(&path, self.location.uid) else {
-            return ControlResult {
-                status: Some(Status::off()),
-                error: None,
-            };
-        };
-        match self.roundtrip_on_stream::<Clicking::Session::Query::Begin>(&mut stream, Empty {}) {
-            Ok(result) => result,
-            Err(_) => ControlResult {
+        match connect_once(&path, self.location.uid) {
+            ConnectOutcome::Offline => ControlResult {
                 status: Some(Status::off()),
                 error: None,
             },
+            ConnectOutcome::Error(fault) => ControlResult {
+                status: None,
+                error: Some(fault),
+            },
+            ConnectOutcome::Connected(mut stream) => {
+                match self
+                    .roundtrip_on_stream::<Clicking::Session::Query::Begin>(&mut stream, Empty {})
+                {
+                    Ok(result) => result,
+                    Err(fault) => ControlResult {
+                        status: None,
+                        error: Some(fault),
+                    },
+                }
+            }
         }
     }
 
-    /// Connect to an existing owner or launch the bundled app Off, then send a typed control.
+    /// Connect to an existing owner or launch the bundled app Off (ONLY on offline), then send one control.
+    ///
+    /// Never duplicates a mutating control after bytes were written, and caches `stream` ONLY on `Ok`.
     pub fn send_control<C: OwnerControl>(&self, payload: C::Payload) -> ControlResult {
         let mut guard = self.stream.lock().expect("ipc client stream poisoned");
-        if let Some(stream) = guard.as_mut() {
-            if let Ok(result) = self.roundtrip_on_stream::<C>(stream, payload.clone()) {
-                return result;
+        if let Some(mut existing) = guard.take() {
+            match self.roundtrip_on_stream::<C>(&mut existing, payload) {
+                Ok(result) => {
+                    *guard = Some(existing);
+                    return result;
+                }
+                Err(fault) => {
+                    // Do not reconnect and blindly replay a mutating control; return explicit fault.
+                    return ControlResult {
+                        status: None,
+                        error: Some(fault),
+                    };
+                }
             }
-            *guard = None;
         }
         let path = self.socket_path();
         let mut stream = match connect_once(&path, self.location.uid) {
-            Ok(stream) => stream,
-            Err(_) => {
+            ConnectOutcome::Connected(stream) => stream,
+            ConnectOutcome::Error(fault) => {
+                return ControlResult {
+                    status: None,
+                    error: Some(fault),
+                };
+            }
+            ConnectOutcome::Offline => {
                 if let Err(fault) = self.launcher.launch() {
                     return ControlResult {
                         status: None,
@@ -486,67 +602,49 @@ impl OwnerConnection {
                 }
                 let deadline = Instant::now() + CONNECT_TIMEOUT;
                 loop {
-                    if let Ok(stream) = connect_once(&path, self.location.uid) {
-                        break stream;
+                    match connect_once(&path, self.location.uid) {
+                        ConnectOutcome::Connected(stream) => break stream,
+                        ConnectOutcome::Error(fault) => {
+                            return ControlResult {
+                                status: None,
+                                error: Some(fault),
+                            };
+                        }
+                        ConnectOutcome::Offline => {
+                            if Instant::now() >= deadline {
+                                return ControlResult {
+                                    status: None,
+                                    error: Some(Fault::new(
+                                        "owner_connect_timeout",
+                                        "Timed out waiting for the AI2AutoClick owner socket.",
+                                        true,
+                                    )),
+                                };
+                            }
+                            thread::sleep(Duration::from_millis(25));
+                        }
                     }
-                    if Instant::now() >= deadline {
-                        return ControlResult {
-                            status: None,
-                            error: Some(Fault::new(
-                                "owner_connect_timeout",
-                                "Timed out waiting for the AI2AutoClick owner socket.",
-                                true,
-                            )),
-                        };
-                    }
-                    thread::sleep(Duration::from_millis(25));
                 }
             }
         };
-        let outcome = match self.roundtrip_on_stream::<C>(&mut stream, payload) {
-            Ok(result) => result,
+        match self.roundtrip_on_stream::<C>(&mut stream, payload) {
+            Ok(result) => {
+                *guard = Some(stream);
+                result
+            }
             Err(fault) => ControlResult {
                 status: None,
                 error: Some(fault),
             },
-        };
-        *guard = Some(stream);
-        outcome
+        }
     }
 
-    fn roundtrip_on_stream<C: Action>(
+    fn roundtrip_on_stream<C: OwnerControl>(
         &self,
         stream: &mut UnixStream,
         payload: C::Payload,
     ) -> Result<ControlResult, Fault> {
-        let prepared: PreparedAction<C> = self.local_registry.prepare::<C>(payload)?;
-        let correlation = prepared.correlation();
-        let captured = Arc::new(Mutex::new(None::<KvEnvelope>));
-        let sink_slot = captured.clone();
-        struct CaptureOne(Arc<Mutex<Option<KvEnvelope>>>);
-        impl ObservationSink for CaptureOne {
-            fn observed(&self, envelope: KvEnvelope) {
-                let mut slot = self.0.lock().expect("capture slot poisoned");
-                if slot.is_none() {
-                    *slot = Some(envelope);
-                }
-            }
-        }
-        let _sub = self
-            .local_registry
-            .subscribe(Arc::new(CaptureOne(sink_slot)));
-        self.local_registry.emit_prepared(prepared);
-        let envelope = captured
-            .lock()
-            .expect("capture slot poisoned")
-            .take()
-            .ok_or_else(|| {
-                Fault::new(
-                    "ipc_encode_failed",
-                    "Could not capture local envelope.",
-                    true,
-                )
-            })?;
+        let (correlation, envelope) = self.local_registry.encode_control::<C>(payload)?;
         let frame = encode_frame(&envelope)?;
         stream
             .write_all(&frame)
@@ -580,11 +678,6 @@ impl OwnerConnection {
                 }
             }
         }
-    }
-
-    /// Expose pending correlation count for diagnostics.
-    pub fn pending_count(&self) -> usize {
-        self.pending.lock().expect("pending lock poisoned").len()
     }
 }
 // end ipc.rs

@@ -1,3 +1,4 @@
+# e2e_ipc.feature Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
 @e2e
 Feature: End-to-end local Unix socket IPC and durable SHA-256 journal
 
@@ -11,7 +12,8 @@ Feature: End-to-end local Unix socket IPC and durable SHA-256 journal
     When the owner handles a rate update and query
     Then actions.journal and the readable _ai2ac.log exist on disk with mode 0600 and valid lines
 
-  Scenario: Offline is_on never invokes launcher while turn_on invokes launcher once
+  Scenario: Offline is_on never launches while non-offline socket errors surface with status None and zero launches
     Given an offline socket directory with a recording launcher
-    When the client calls is_on without an owner and then calls turn_on
-    Then is_on returned off with 0 launches and turn_on invoked the launcher once
+    When the client calls is_on without an owner, then hits a non-socket error path, and then calls turn_on offline
+    Then offline is_on returned off with 0 launches, unsafe socket returned status None with 0 launches, and offline turn_on invoked the launcher once
+# end e2e_ipc.feature

@@ -1,3 +1,4 @@
+# ui_projection.feature Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
 Feature: Rust-owned menu bar UI projection
 
   Scenario: Off state projects closed fist menu and preview icons
@@ -49,3 +50,9 @@ Feature: Rust-owned menu bar UI projection
     Given a default UI projection state
     When Accessibility trust becomes false and then true
     Then accessibility switches from "Click to install" to "Installed"
+
+  Scenario: Projection diff emits only changed keys after initial full attach
+    Given a default UI projection state
+    When status rate updates from 100 to 125 tenths and projection diffs
+    Then the delta contains rate_value "12.5" and omits unchanged version and info_url keys
+# end ui_projection.feature
