@@ -4,8 +4,8 @@
 use crate::{
     build_info,
     contract::{
-        AccessibilityPresentation, Fault, HotkeyCapturePresentation, HotkeySpec, Projection, State,
-        Status, WEBSITE_URL, format_clicks_per_sec,
+        AccessibilityPresentation, Fault, HotkeyCapturePresentation, HotkeySpec, Projection,
+        ScreenPoint, State, Status, WEBSITE_URL, format_clicks_per_sec,
     },
 };
 use std::collections::HashMap;
@@ -34,6 +34,8 @@ pub struct UiProjectionState {
     pub hover_log_path: Option<String>,
     /// Compiled product version string (`vYYYY.MM.DD (N)` or `"Development"`).
     pub version: String,
+    /// Monotonic sequence number for compact popup sparkle delta projections.
+    sparkle_seq: u64,
 }
 
 impl Default for UiProjectionState {
@@ -53,11 +55,24 @@ impl Default for UiProjectionState {
             hover_log_value: None,
             hover_log_path: None,
             version: build_info::VERSION.into(),
+            sparkle_seq: 0,
         }
     }
 }
 
 impl UiProjectionState {
+    /// Emit a compact changed-only sparkle delta (`sparkle_x`, `sparkle_y`, `sparkle_seq`) without full state.
+    pub fn next_sparkle_delta(&mut self, point: ScreenPoint) -> Projection {
+        self.sparkle_seq = self.sparkle_seq.wrapping_add(1);
+        let mut text = HashMap::with_capacity(3);
+        text.insert("sparkle_x".into(), format!("{:.2}", point.x));
+        text.insert("sparkle_y".into(), format!("{:.2}", point.y));
+        text.insert("sparkle_seq".into(), self.sparkle_seq.to_string());
+        Projection {
+            text,
+            flags: HashMap::new(),
+        }
+    }
     /// Update status from a canonical owner update; clears stale errors once healthy.
     pub fn apply_status(&mut self, status: Status) {
         if status.state != State::Error {

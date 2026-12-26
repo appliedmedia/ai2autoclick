@@ -22,6 +22,61 @@ pub struct WebsiteCompletion {
     pub opened: bool,
 }
 
+/// Point in macOS CoreGraphics global display coordinates (primary screen top-left origin).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenPoint {
+    /// Horizontal coordinate in CoreGraphics display points.
+    pub x: f64,
+    /// Vertical coordinate in CoreGraphics display points.
+    pub y: f64,
+}
+
+/// Axis-aligned rectangle in macOS CoreGraphics global display coordinates.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenRect {
+    /// Left edge in CoreGraphics display points.
+    pub x: f64,
+    /// Top edge in CoreGraphics display points.
+    pub y: f64,
+    /// Width in display points; must be finite and strictly positive to contain any point.
+    pub width: f64,
+    /// Height in display points; must be finite and strictly positive to contain any point.
+    pub height: f64,
+}
+
+impl ScreenRect {
+    /// Return true iff all coordinates are finite, width and height are positive, and `point` is inside.
+    pub fn contains(&self, point: ScreenPoint) -> bool {
+        if !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.width.is_finite()
+            || !self.height.is_finite()
+            || !point.x.is_finite()
+            || !point.y.is_finite()
+            || self.width <= 0.0
+            || self.height <= 0.0
+        {
+            return false;
+        }
+        point.x >= self.x
+            && point.x <= self.x + self.width
+            && point.y >= self.y
+            && point.y <= self.y + self.height
+    }
+}
+
+/// CoreGraphics global screen bounds of AI2AutoClick's own UI surfaces excluded from synthetic clicks.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiSurfaces {
+    /// Open popover window bounds in CoreGraphics coordinates, or `None` when closed.
+    pub popup: Option<ScreenRect>,
+    /// Menu-bar status item bounds in CoreGraphics coordinates, or `None` when unavailable.
+    pub status_item: Option<ScreenRect>,
+}
+
 /// Observed macOS Accessibility trust state projected to the menu UI.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

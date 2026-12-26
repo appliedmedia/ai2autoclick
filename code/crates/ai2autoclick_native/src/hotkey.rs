@@ -129,6 +129,9 @@ mod macos {
 
     const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
     const K_EVENT_HOT_KEY_PRESSED: u32 = 5;
+    const K_EVENT_PARAM_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+    const TYPE_EVENT_HOT_KEY_ID: u32 = u32::from_be_bytes(*b"hkid");
+    const EVENT_NOT_HANDLED_ERR: i32 = -9874;
     const SIGNATURE_AIAC: u32 = u32::from_be_bytes(*b"AIAC");
     const HOTKEY_ID: u32 = 1;
 
@@ -223,7 +226,16 @@ mod macos {
 
     #[link(name = "Carbon", kind = "framework")]
     unsafe extern "C" {
-        fn GetApplicationEventTarget() -> EventTargetRef;
+        fn GetEventDispatcherTarget() -> EventTargetRef;
+        fn GetEventParameter(
+            in_event: EventRef,
+            in_name: u32,
+            in_desired_type: u32,
+            out_actual_type: *mut u32,
+            in_buffer_size: usize,
+            out_actual_size: *mut usize,
+            out_data: *mut c_void,
+        ) -> i32;
         fn InstallEventHandler(
             in_target: EventTargetRef,
             in_handler: unsafe extern "C" fn(EventHandlerCallRef, EventRef, *mut c_void) -> i32,
@@ -275,13 +287,32 @@ mod macos {
 
     unsafe extern "C" fn carbon_handler(
         _call: EventHandlerCallRef,
-        _event: EventRef,
+        event: EventRef,
         user_data: *mut c_void,
     ) -> i32 {
-        if !user_data.is_null() {
-            let ctx = unsafe { &*(user_data as *const CarbonContext) };
-            (ctx.callback)();
+        if user_data.is_null() {
+            return EVENT_NOT_HANDLED_ERR;
         }
+        let mut hotkey_id = EventHotKeyID {
+            signature: 0,
+            id: 0,
+        };
+        let status = unsafe {
+            GetEventParameter(
+                event,
+                K_EVENT_PARAM_DIRECT_OBJECT,
+                TYPE_EVENT_HOT_KEY_ID,
+                ptr::null_mut(),
+                std::mem::size_of::<EventHotKeyID>(),
+                ptr::null_mut(),
+                (&raw mut hotkey_id).cast(),
+            )
+        };
+        if status != 0 || hotkey_id.signature != SIGNATURE_AIAC || hotkey_id.id != HOTKEY_ID {
+            return EVENT_NOT_HANDLED_ERR;
+        }
+        let ctx = unsafe { &*(user_data as *const CarbonContext) };
+        (ctx.callback)();
         0
     }
 
@@ -437,11 +468,11 @@ mod macos {
             if spec.ctrl {
                 modifiers |= CONTROL_KEY;
             }
-            let target = unsafe { GetApplicationEventTarget() };
+            let target = unsafe { GetEventDispatcherTarget() };
             if target.is_null() {
                 return Err(Fault::new(
                     "hotkey_target_unavailable",
-                    "Application event target is unavailable for hotkey registration.",
+                    "Event dispatcher target is unavailable for hotkey registration.",
                     true,
                 ));
             }

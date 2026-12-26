@@ -11,6 +11,8 @@ use std::path::PathBuf;
 pub enum StartSource {
     /// Global keyboard shortcut pressed by the user.
     Hotkey,
+    /// Real user click on the popup preview icon or status label.
+    Popup,
     /// Explicit `turn_on` tool call over MCP.
     Mcp,
 }
@@ -21,6 +23,8 @@ pub enum StartSource {
 pub enum StopSource {
     /// Global keyboard shortcut pressed by the user.
     Hotkey,
+    /// Real user click on the popup preview icon or status label.
+    Popup,
     /// Clicking the menu-bar status icon immediately stops clicking.
     MenuBar,
     /// Explicit `turn_off` tool call over MCP.
@@ -48,11 +52,11 @@ pub struct StopClickingRequest {
     pub source: StopSource,
 }
 
-/// Request to toggle clicking from the global hotkey (never from the menu-bar icon).
+/// Request to toggle clicking from the global hotkey or popup controls (never from the menu-bar icon).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToggleClickingRequest {
-    /// Origin of the toggle command; only Hotkey can start via toggle.
+    /// Origin of the toggle command; MenuBar is unrepresentable here by design.
     pub source: StartSource,
 }
 

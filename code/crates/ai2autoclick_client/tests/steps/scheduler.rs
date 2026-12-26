@@ -5,7 +5,7 @@ use ai2autoclick_client::{
     contract::Fault,
     scheduler::{ClickScheduler, Clock, VirtualClock},
 };
-use ai2autoclick_native::clicker::ClickDevice;
+use ai2autoclick_native::clicker::{ClickDevice, ClickOutcome};
 use cucumber::{World, given, then, when};
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -34,12 +34,12 @@ impl CountingDevice {
 }
 
 impl ClickDevice for CountingDevice {
-    fn emit_left_click(&self) -> Result<(), Fault> {
+    fn emit_left_click(&self) -> Result<ClickOutcome, Fault> {
         if let Some(code) = self.fail_code {
             return Err(Fault::new(code, "Simulated click device fault.", true));
         }
         self.clicks.fetch_add(1, Ordering::AcqRel);
-        Ok(())
+        Ok(ClickOutcome::Emitted)
     }
 }
 

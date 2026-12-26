@@ -1,14 +1,14 @@
 # foundation.feature Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
 Feature: AI2AutoClick core owner foundation
 
-  Scenario: Owner starts off with default rate 10.0 and default hotkey
+  Scenario: Owner starts off with default rate 1.0 and default hotkey
     Given an in-memory owner with Accessibility trusted
-    Then the owner status is off at rate 10.0 with hotkey "⌃⌥C"
+    Then the owner status is off at rate 1.0 with hotkey "⌃⌥C"
 
   Scenario: Global hotkey starts clicking when Accessibility is trusted
     Given an in-memory owner with Accessibility trusted
     When the global hotkey triggers
-    Then the owner status is on and advancing virtual time by 250ms emits 3 clicks
+    Then the owner status is on and advancing virtual time by 2500ms emits 3 clicks
 
   Scenario: Global hotkey refuses to start when Accessibility is untrusted
     Given an in-memory owner with Accessibility denied
@@ -92,4 +92,32 @@ Feature: AI2AutoClick core owner foundation
     When the global hotkey triggers
     And Accessibility trust is granted and queried
     Then the owner recovers from error to off with is_on false and only one error event was dispatched
+
+  Scenario: Popup click toggles clicking on and off while menu-bar click remains stop-only
+    Given an in-memory owner with Accessibility trusted
+    When the popup toggle is triggered
+    Then the owner status is on and advancing virtual time by 1000ms emits 2 clicks
+    When the popup toggle is triggered
+    Then the owner status is off and advancing virtual time by 1000ms emits 0 additional clicks
+    When the menu-bar icon is clicked
+    Then the owner status remains off and advancing virtual time by 500ms emits 0 clicks
+
+  Scenario: Clicks over open popup skip OS emission, emit sparkles, and resume clicking outside popup
+    Given an in-memory owner with Accessibility trusted
+    And UI surfaces set popup x 100 y 40 width 264 height 276 and status item x 1200 y 0 width 28 height 24
+    And cursor moves to x 180 y 150
+    When the popup toggle is triggered
+    And virtual time advances by 2000ms and scheduler steps
+    Then the owner remains on with 0 OS clicks emitted and 3 sparkles observed at x 180 y 150
+    When cursor moves to x 600 y 400
+    And virtual time advances by 1000ms and scheduler steps
+    Then the owner remains on with 1 OS clicks emitted and 3 total sparkles observed
+
+  Scenario: Clicks over status item skip OS emission with zero sparkles while clicking stays on
+    Given an in-memory owner with Accessibility trusted
+    And UI surfaces set popup x 100 y 40 width 264 height 276 and status item x 1200 y 0 width 28 height 24
+    And cursor moves to x 1210 y 12
+    When the global hotkey triggers
+    And virtual time advances by 2000ms and scheduler steps
+    Then the owner remains on with 0 OS clicks emitted and 0 total sparkles observed
 # end foundation.feature

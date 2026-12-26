@@ -3,8 +3,8 @@
 
 Font-free SVG masters rendered in pure Rust by `cargo xtask assets`:
 
-* `menu-on.svg` (24x24): pointing index finger silhouette (active clicking).
-* `menu-off.svg` (24x24): closed fist silhouette (idle / off).
-* `menu-error.svg` (24x24): closed fist with crisp error `X` indicator.
-* `app.svg` (1024x1024): detailed pointing-finger click icon for `app.icns`.
+* `menu-on.svg` (24x24): pointing index finger hand with four lightning bolts radiating semi-upward from the fingertip, two on each side (active clicking).
+* `menu-off.svg` (24x24): pointing index finger hand without lightning bolts (idle / off).
+* `menu-error.svg` (24x24): pointing index finger hand with crisp upper-right error `X` badge cutout.
+* `app.svg` (1024x1024): primary app icon featuring the pointing index finger hand with four semi-upward fingertip lightning bolts for `app.icns`.
 <!-- end README.md -->

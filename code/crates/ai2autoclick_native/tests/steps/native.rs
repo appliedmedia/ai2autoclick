@@ -3,8 +3,11 @@
 
 use ai2autoclick_backend::contract::{Fault, HotkeySpec};
 use ai2autoclick_native::{
-    accessibility::{AccessibilityApi, SystemAccessibility},
-    clicker::{ClickDevice, GatedClickDevice},
+    accessibility::{ACCESSIBILITY_SETTINGS_URL, AccessibilityApi, SystemAccessibility},
+    clicker::{
+        ClickDevice, ClickExclusion, ClickOutcome, GatedClickDevice, ScreenPoint, ScreenRect,
+        UiSurfaces,
+    },
     hotkey::{HotkeyRegistrar, SystemHotkeyRegistrar},
     identity::{readable_log_path_at, runtime_directory},
     launch::launch_owner,
@@ -13,7 +16,7 @@ use cucumber::{World, given, then, when};
 use std::{
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -42,20 +45,41 @@ impl AccessibilityApi for ToggleAccessibility {
 
 struct CountingClickDevice {
     clicks: AtomicUsize,
+    cursor_reads: AtomicUsize,
+    cursor: Mutex<ScreenPoint>,
+    last_emitted_at: Mutex<Option<ScreenPoint>>,
 }
 
 impl CountingClickDevice {
     fn new() -> Self {
         Self {
             clicks: AtomicUsize::new(0),
+            cursor_reads: AtomicUsize::new(0),
+            cursor: Mutex::new(ScreenPoint { x: 500.0, y: 500.0 }),
+            last_emitted_at: Mutex::new(None),
         }
+    }
+
+    fn set_cursor(&self, point: ScreenPoint) {
+        *self.cursor.lock().expect("cursor lock") = point;
     }
 }
 
 impl ClickDevice for CountingClickDevice {
-    fn emit_left_click(&self) -> Result<(), Fault> {
+    fn cursor_location(&self) -> Result<ScreenPoint, Fault> {
+        self.cursor_reads.fetch_add(1, Ordering::AcqRel);
+        Ok(*self.cursor.lock().expect("cursor lock"))
+    }
+
+    fn emit_left_click_at(&self, point: ScreenPoint) -> Result<ClickOutcome, Fault> {
         self.clicks.fetch_add(1, Ordering::AcqRel);
-        Ok(())
+        *self.last_emitted_at.lock().expect("emitted lock") = Some(point);
+        Ok(ClickOutcome::Emitted)
+    }
+
+    fn emit_left_click(&self) -> Result<ClickOutcome, Fault> {
+        let point = self.cursor_location()?;
+        self.emit_left_click_at(point)
     }
 }
 
@@ -63,7 +87,9 @@ impl ClickDevice for CountingClickDevice {
 struct NativeWorld {
     accessibility: Arc<ToggleAccessibility>,
     raw_device: Arc<CountingClickDevice>,
+    exclusion: ClickExclusion,
     registrar: SystemHotkeyRegistrar,
+    last_outcome: Option<ClickOutcome>,
     last_fault: Option<String>,
     probe_result: Option<bool>,
     runtime_dir: String,
@@ -83,7 +109,9 @@ impl Default for NativeWorld {
         Self {
             accessibility: Arc::new(ToggleAccessibility::new(false)),
             raw_device: Arc::new(CountingClickDevice::new()),
+            exclusion: ClickExclusion::new(),
             registrar: SystemHotkeyRegistrar::new(),
+            last_outcome: None,
             last_fault: None,
             probe_result: None,
             runtime_dir: String::new(),
@@ -95,17 +123,61 @@ impl Default for NativeWorld {
 #[given("Accessibility trust is denied")]
 fn trust_denied(world: &mut NativeWorld) {
     world.accessibility.trusted.store(false, Ordering::Release);
+    world.exclusion.update(UiSurfaces::default());
 }
 
 #[given("Accessibility trust is granted")]
 fn trust_granted(world: &mut NativeWorld) {
     world.accessibility.trusted.store(true, Ordering::Release);
+    world.exclusion.update(UiSurfaces::default());
+}
+
+#[given(expr = "popup surface covers x {float} y {float} width {float} height {float}")]
+fn set_popup_surface(world: &mut NativeWorld, x: f64, y: f64, width: f64, height: f64) {
+    let mut surfaces = world.exclusion.snapshot();
+    surfaces.popup = Some(ScreenRect {
+        x,
+        y,
+        width,
+        height,
+    });
+    world.exclusion.update(surfaces);
+}
+
+#[given(expr = "status item surface covers x {float} y {float} width {float} height {float}")]
+fn set_status_item_surface(world: &mut NativeWorld, x: f64, y: f64, width: f64, height: f64) {
+    let mut surfaces = world.exclusion.snapshot();
+    surfaces.status_item = Some(ScreenRect {
+        x,
+        y,
+        width,
+        height,
+    });
+    world.exclusion.update(surfaces);
+}
+
+#[given(expr = "cursor is at x {float} y {float}")]
+fn set_cursor(world: &mut NativeWorld, x: f64, y: f64) {
+    world.raw_device.set_cursor(ScreenPoint { x, y });
 }
 
 #[when("the gated click device emits a left click")]
 fn emit_gated_click(world: &mut NativeWorld) {
-    let gated = GatedClickDevice::new(world.accessibility.clone(), world.raw_device.clone());
-    world.last_fault = gated.emit_left_click().err().map(|fault| fault.fault_code);
+    let gated = GatedClickDevice::with_exclusion(
+        world.accessibility.clone(),
+        world.raw_device.clone(),
+        world.exclusion.clone(),
+    );
+    match gated.emit_left_click() {
+        Ok(outcome) => {
+            world.last_outcome = Some(outcome);
+            world.last_fault = None;
+        }
+        Err(fault) => {
+            world.last_outcome = None;
+            world.last_fault = Some(fault.fault_code);
+        }
+    }
 }
 
 #[then(expr = "zero synthetic clicks are delivered and the fault is {string}")]
@@ -117,11 +189,38 @@ fn assert_blocked_click(world: &mut NativeWorld, code: String) {
 #[then("exactly 1 synthetic click is delivered without error")]
 fn assert_delivered_click(world: &mut NativeWorld) {
     assert_eq!(world.raw_device.clicks.load(Ordering::Acquire), 1);
+    assert_eq!(world.raw_device.cursor_reads.load(Ordering::Acquire), 1);
+    assert_eq!(world.last_outcome, Some(ClickOutcome::Emitted));
+    assert_eq!(world.last_fault, None);
+}
+
+#[then(
+    expr = "zero synthetic clicks are delivered and outcome is SkippedInPopup at x {float} y {float}"
+)]
+fn assert_skipped_in_popup(world: &mut NativeWorld, x: f64, y: f64) {
+    assert_eq!(world.raw_device.clicks.load(Ordering::Acquire), 0);
+    assert_eq!(world.raw_device.cursor_reads.load(Ordering::Acquire), 1);
+    assert_eq!(
+        world.last_outcome,
+        Some(ClickOutcome::SkippedInPopup(ScreenPoint { x, y }))
+    );
+    assert_eq!(world.last_fault, None);
+}
+
+#[then("zero synthetic clicks are delivered and outcome is SkippedInStatusItem")]
+fn assert_skipped_in_status_item(world: &mut NativeWorld) {
+    assert_eq!(world.raw_device.clicks.load(Ordering::Acquire), 0);
+    assert_eq!(world.raw_device.cursor_reads.load(Ordering::Acquire), 1);
+    assert_eq!(world.last_outcome, Some(ClickOutcome::SkippedInStatusItem));
     assert_eq!(world.last_fault, None);
 }
 
 #[when("the real SystemAccessibility non-prompting trust probe runs")]
 fn probe_real_accessibility(world: &mut NativeWorld) {
+    assert_eq!(
+        ACCESSIBILITY_SETTINGS_URL,
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+    );
     let api = SystemAccessibility;
     world.probe_result = Some(api.is_trusted());
 }

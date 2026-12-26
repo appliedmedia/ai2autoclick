@@ -4,8 +4,9 @@
 use crate::{
     contract::{
         Accessibility, ClickRateUpdate, Clicking, Empty, Error, Hotkey, HotkeyCaptureOutcome,
-        HotkeySpec, KvEnvelope, Log, ModifierFlags, ObservationSink, Projection,
-        StopClickingRequest, StopSource, Ui, WebsiteCompletion,
+        HotkeySpec, KvEnvelope, Log, ModifierFlags, ObservationSink, Projection, ScreenRect,
+        StartSource, StopClickingRequest, StopSource, ToggleClickingRequest, Ui, UiSurfaces,
+        WebsiteCompletion,
     },
     ipc::{OwnerServer, for_current_user},
     projection::UiProjectionState,
@@ -31,11 +32,58 @@ pub fn build_stamp() -> String {
     crate::build_info::STAMP.into()
 }
 
+/// CoreGraphics `kCGEventSourceUserData` tag (`"AI2ACKLK"`) stamped on every synthetic click.
+#[uniffi::export]
+pub fn synthetic_click_user_data() -> i64 {
+    crate::contract::SYNTHETIC_CLICK_USER_DATA
+}
+
+/// CoreGraphics global screen rectangle exported across UniFFI for self-surface exclusion.
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+pub struct NativeScreenRect {
+    /// Left edge in CoreGraphics display points.
+    pub x: f64,
+    /// Top edge in CoreGraphics display points.
+    pub y: f64,
+    /// Width in display points.
+    pub width: f64,
+    /// Height in display points.
+    pub height: f64,
+}
+
+fn sanitize_screen_rect(rect: Option<NativeScreenRect>) -> Option<ScreenRect> {
+    let rect = rect?;
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return None;
+    }
+    Some(ScreenRect {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+    })
+}
+
 /// Typed native UI intents; the thin Swift shell never folds domain state, clamps rates, or builds genera.
 #[derive(Clone, Debug, uniffi::Enum)]
 pub enum NativeIntent {
     /// Clicking the menu-bar icon ALWAYS immediately stops clicking and NEVER starts it.
     StopFromMenuBar,
+    /// Real user click on the popup preview icon or status label toggles clicking on/off.
+    ToggleFromPopup,
+    /// Report updated CoreGraphics screen bounds for the open popup and menu-bar status item.
+    UpdateUiSurfaces {
+        /// Open popover bounds in CoreGraphics display coordinates, or `None` when closed.
+        popup: Option<NativeScreenRect>,
+        /// Menu-bar status item bounds in CoreGraphics display coordinates, or `None` when unavailable.
+        status_item: Option<NativeScreenRect>,
+    },
     /// Raw text committed from the `Clicks per sec:` numeric field; Rust parses, clamps, and formats.
     SetClicksPerSecInput {
         /// Unparsed string entered by the user.
@@ -221,6 +269,16 @@ impl ObservationSink for HostSink {
             self.observer.observed(text, flags);
             return;
         }
+        if let Ok(Some(point)) = envelope.payload::<Ui::Popup::Sparkle::Update>() {
+            let delta = self
+                .state
+                .lock()
+                .expect("ui projection lock poisoned")
+                .ui
+                .next_sparkle_delta(point);
+            self.observer.observed(delta.text, delta.flags);
+            return;
+        }
         if let Ok(Some(_)) = envelope.payload::<Ui::LogWindow::Close::End>() {
             let mut flags = HashMap::new();
             flags.insert("log_visible".into(), false);
@@ -365,6 +423,17 @@ impl NativeHost {
                 self.server.runtime().emergency_stop();
                 registry.emit::<Clicking::Session::Stop::Begin>(StopClickingRequest {
                     source: StopSource::MenuBar,
+                });
+            }
+            NativeIntent::ToggleFromPopup => {
+                registry.emit::<Clicking::Session::Toggle::Begin>(ToggleClickingRequest {
+                    source: StartSource::Popup,
+                });
+            }
+            NativeIntent::UpdateUiSurfaces { popup, status_item } => {
+                registry.emit::<Ui::Surfaces::Bounds::Update>(UiSurfaces {
+                    popup: sanitize_screen_rect(popup),
+                    status_item: sanitize_screen_rect(status_item),
                 });
             }
             NativeIntent::SetClicksPerSecInput { raw } => {

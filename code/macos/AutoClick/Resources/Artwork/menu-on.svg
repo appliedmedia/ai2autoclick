@@ -1,19 +1,21 @@
 <!-- menu-on.svg Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute. -->
 <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" role="img" aria-labelledby="menu-on-title menu-on-description">
   <title id="menu-on-title">AI2AutoClick on</title>
-  <desc id="menu-on-description">Monochrome pointing index finger silhouette with subtle click arcs at the fingertip. Auto-clicking is on.</desc>
+  <desc id="menu-on-description">Monochrome pointing index finger hand silhouette with four lightning bolts radiating semi-upward from the fingertip, two on each side. Auto-clicking is on.</desc>
   <defs>
     <mask id="pointing-seams" x="0" y="0" width="24" height="24" maskUnits="userSpaceOnUse">
       <rect width="24" height="24" fill="#fff"/>
-      <path d="M12.2 10.4V14.0M14.7 11.6V14.5M17.0 13.0V15.2" fill="none" stroke="#000" stroke-width="0.9" stroke-linecap="round"/>
+      <path d="M12.6 11.8V15.1M14.9 12.9V15.6M17.0 14.2V16.2" fill="none" stroke="#000" stroke-width="0.9" stroke-linecap="round"/>
     </mask>
   </defs>
-  <g id="click-arcs" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round">
-    <path d="M5.2 4.8Q6.3 2.8 8.3 2.2"/>
-    <path d="M15.8 4.8Q14.7 2.8 12.7 2.2"/>
+  <g id="fingertip-lightnings" fill="none" stroke="#000" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M8.1 4.2L6.5 3.2L7.0 2.3L4.4 1.5"/>
+    <path d="M7.6 7.8L5.4 7.3L5.9 6.2L2.2 5.5"/>
+    <path d="M13.9 4.2L15.5 3.2L15.0 2.3L17.6 1.5"/>
+    <path d="M14.4 7.8L16.6 7.3L16.1 6.2L19.8 5.5"/>
   </g>
   <g id="pointing-hand" mask="url(#pointing-seams)" fill="#000">
-    <path d="M8.8 3.2C8.8 2.1 9.6 1.4 10.5 1.4C11.4 1.4 12.2 2.1 12.2 3.2V10.0H13.0C13.9 10.0 14.6 10.6 14.7 11.4H15.3C16.2 11.4 16.9 12.0 17.0 12.8H17.4C18.3 12.8 19.0 13.5 19.0 14.4V16.6C19.0 19.9 16.5 22.4 13.0 22.4H10.4C8.0 22.4 6.2 21.0 5.3 18.8L3.7 14.8C3.3 13.9 3.7 12.9 4.6 12.5C5.4 12.2 6.3 12.5 6.8 13.3L8.8 16.1V3.2Z"/>
+    <path d="M9.4 5.4C9.4 4.3 10.1 3.6 11.0 3.6C11.9 3.6 12.6 4.3 12.6 5.4V11.5H13.4C14.2 11.5 14.8 12.1 14.9 12.8H15.5C16.3 12.8 16.9 13.4 17.0 14.1H17.4C18.2 14.1 18.9 14.8 18.9 15.6V17.6C18.9 20.6 16.6 22.8 13.3 22.8H10.9C8.7 22.8 7.0 21.5 6.2 19.5L4.7 15.9C4.3 15.0 4.7 14.1 5.5 13.7C6.3 13.4 7.1 13.8 7.6 14.5L9.4 17.1V5.4Z"/>
   </g>
 </svg>
 <!-- end menu-on.svg -->

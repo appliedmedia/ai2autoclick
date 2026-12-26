@@ -5,9 +5,9 @@ use ai2autoclick_backend::{
     contract::{
         Clicking, ControlResult, DEFAULT_CLICKS_PER_SEC_TENTHS, Empty, HotkeyCapturePresentation,
         HotkeySpec, IdGeneration, KvEnvelope, MAX_CLICKS_PER_SEC_TENTHS, ModifierFlags,
-        ObservationSink, ReadableLogFormatter, RegistryBuilder, State, Status,
-        format_clicks_per_sec, interval_for_rate, is_valid_moment, parse_build_id,
-        parse_mcp_clicks_per_sec, parse_ui_click_rate_input,
+        ObservationSink, ReadableLogFormatter, RegistryBuilder, SYNTHETIC_CLICK_USER_DATA,
+        ScreenPoint, ScreenRect, State, Status, format_clicks_per_sec, interval_for_rate,
+        is_valid_moment, parse_build_id, parse_mcp_clicks_per_sec, parse_ui_click_rate_input,
     },
     mcp::{tool_output, tool_output_schema},
 };
@@ -36,6 +36,8 @@ struct ContractWorld {
     encoded_genus: String,
     ui_rate_tenths: Vec<u32>,
     ipc_admit_error: Option<String>,
+    rect_results: Vec<bool>,
+    synthetic_tag: i64,
 }
 
 #[when("I inspect the default off status")]
@@ -43,14 +45,15 @@ fn inspect_default(world: &mut ContractWorld) {
     world.status = Some(Status::off());
 }
 
-#[then(expr = "the status is off with rate 10.0 clicks per second and default hotkey {string}")]
+#[then(expr = "the status is off with rate 1.0 clicks per second and default hotkey {string}")]
 fn assert_default(world: &mut ContractWorld, expected_hotkey: String) {
     let status = world.status.as_ref().expect("status set");
     assert_eq!(status.is_on, Some(false));
     assert!(!status.desired_on);
     assert_eq!(status.state, State::Off);
     assert_eq!(status.clicks_per_sec_tenths, DEFAULT_CLICKS_PER_SEC_TENTHS);
-    assert_eq!(status.clicks_per_sec, 10.0);
+    assert_eq!(status.clicks_per_sec_tenths, 10);
+    assert_eq!(status.clicks_per_sec, 1.0);
     assert_eq!(status.max_clicks_per_sec_tenths, MAX_CLICKS_PER_SEC_TENTHS);
     assert_eq!(
         status.hotkey.as_ref().map(HotkeySpec::display).as_deref(),
@@ -399,6 +402,75 @@ fn submit_quit_to_ipc(world: &mut ContractWorld) {
 #[then(expr = "admit_ipc rejects it with {string}")]
 fn assert_admit_ipc_error(world: &mut ContractWorld, code: String) {
     assert_eq!(world.ipc_admit_error.as_deref(), Some(code.as_str()));
+}
+
+#[when(
+    "I evaluate ScreenRect containment for interior, boundary, outside, zero-size, negative-size, and NaN cases"
+)]
+fn evaluate_screen_rect(world: &mut ContractWorld) {
+    let rect = ScreenRect {
+        x: 100.0,
+        y: 50.0,
+        width: 264.0,
+        height: 276.0,
+    };
+    let zero_w = ScreenRect {
+        x: 100.0,
+        y: 50.0,
+        width: 0.0,
+        height: 276.0,
+    };
+    let neg_h = ScreenRect {
+        x: 100.0,
+        y: 50.0,
+        width: 264.0,
+        height: -10.0,
+    };
+    let nan_rect = ScreenRect {
+        x: f64::NAN,
+        y: 50.0,
+        width: 264.0,
+        height: 276.0,
+    };
+    world.rect_results = vec![
+        rect.contains(ScreenPoint { x: 200.0, y: 150.0 }),
+        rect.contains(ScreenPoint { x: 100.0, y: 50.0 }),
+        rect.contains(ScreenPoint { x: 364.0, y: 326.0 }),
+        rect.contains(ScreenPoint { x: 99.9, y: 150.0 }),
+        rect.contains(ScreenPoint { x: 200.0, y: 326.1 }),
+        zero_w.contains(ScreenPoint { x: 100.0, y: 100.0 }),
+        neg_h.contains(ScreenPoint { x: 150.0, y: 45.0 }),
+        nan_rect.contains(ScreenPoint { x: 150.0, y: 150.0 }),
+        rect.contains(ScreenPoint {
+            x: f64::NAN,
+            y: 150.0,
+        }),
+        rect.contains(ScreenPoint {
+            x: 150.0,
+            y: f64::INFINITY,
+        }),
+    ];
+}
+
+#[then("only valid interior and boundary points are contained")]
+fn assert_screen_rect(world: &mut ContractWorld) {
+    assert_eq!(
+        world.rect_results,
+        vec![
+            true, true, true, false, false, false, false, false, false, false
+        ]
+    );
+}
+
+#[when("I inspect the synthetic click user data constant")]
+fn inspect_synthetic_tag(world: &mut ContractWorld) {
+    world.synthetic_tag = SYNTHETIC_CLICK_USER_DATA;
+}
+
+#[then("the synthetic click tag equals 0x41493241434B4C4B")]
+fn assert_synthetic_tag(world: &mut ContractWorld) {
+    assert_eq!(world.synthetic_tag, 0x4149_3241_434B_4C4B);
+    assert_eq!(&world.synthetic_tag.to_be_bytes(), b"AI2ACKLK");
 }
 
 #[when("I generate the MCP tool output schema")]

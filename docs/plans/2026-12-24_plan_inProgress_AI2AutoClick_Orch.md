@@ -8,9 +8,9 @@
 
 ## Stated goals
 
-* G1:SafeMenuAutoClicker: Users control synthetic left-clicking on macOS with a pointing-finger/closed-fist menu-bar icon where clicking the icon always immediately stops clicking and never starts it, a configurable `0.0–200.0` clicks/sec rate (`0.1` increments, `0.0` pauses), and an interactive global shortcut capture button (`⌃⌥C` default, live modifier glyphs, click-away/Escape clear to `(none)`).
+* G1:SafeMenuAutoClicker: Users control synthetic left-clicking on macOS with a pointing-finger menu-bar icon (showing four semi-upward fingertip lightning bolts while active and an upper-right `X` badge on error) where clicking the menu-bar icon always immediately stops clicking and never starts it, real clicks on the popup preview icon or status label toggle clicking live while keeping the popup open, synthetic clicks skip our own popup (rendering a non-interactive sparkle burst under the cursor) and menu-bar status item, a configurable `0.0–200.0` clicks/sec rate (`1.0` default, `0.1` increments, `0.0` pauses), and an interactive global shortcut capture button (`⌃⌥C` default, Carbon `GetEventDispatcherTarget()` delivery, live modifier glyphs, click-away/Escape clear to `(none)`).
 * G2:LocalMcpControl: Local MCP clients inspect status (`is_on` without launching an offline app) and control clicking (`turn_on`, `turn_off`, `set_click_rate`) through the bundled `ai2autoclick-mcp` stdio server over a private same-user Unix socket.
-* G3:AccessibleSetupAndDiagnostics: Users see live status, Accessibility setup (`Click to install` / `Installed`), version, website (`https://ai2ac.info`), and current read-only session log from a compact hover panel and dropdown without unsolicited permission prompts.
+* G3:AccessibleSetupAndDiagnostics: Users see live status, Accessibility setup (`Click to install` / `Installed`, where clicking Install prompts and opens System Settings → Privacy & Security → Accessibility directly when untrusted), version, website (`https://ai2ac.info`), and current read-only session log from a compact hover panel and dropdown without unsolicited permission prompts.
 
 ## Principles and constraints
 

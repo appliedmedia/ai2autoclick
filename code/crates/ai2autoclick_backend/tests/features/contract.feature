@@ -3,7 +3,7 @@ Feature: AI2AutoClick domain contract invariants
 
   Scenario: Default owner status starts off with default rate and hotkey
     When I inspect the default off status
-    Then the status is off with rate 10.0 clicks per second and default hotkey "⌃⌥C"
+    Then the status is off with rate 1.0 clicks per second and default hotkey "⌃⌥C"
 
   Scenario: Default hotkey formats modifiers in canonical macOS order
     When I format a hotkey with cmd, ctrl, shift, opt, fn and key "K"
@@ -68,4 +68,12 @@ Feature: AI2AutoClick domain contract invariants
   Scenario: IPC admission accepts OwnerControl and rejects non-OwnerControl actions
     When I submit an inadmissible Quit envelope to admit_ipc
     Then admit_ipc rejects it with "inadmissible_action"
+
+  Scenario: ScreenRect contains checks inclusive bounds and rejects non-positive or non-finite inputs
+    When I evaluate ScreenRect containment for interior, boundary, outside, zero-size, negative-size, and NaN cases
+    Then only valid interior and boundary points are contained
+
+  Scenario: Synthetic click user data constant matches canonical AI2ACKLK tag
+    When I inspect the synthetic click user data constant
+    Then the synthetic click tag equals 0x41493241434B4C4B
 # end contract.feature

@@ -1,12 +1,12 @@
 # ui_projection.feature Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
 Feature: Rust-owned menu bar UI projection
 
-  Scenario: Off state projects closed fist menu and preview icons
+  Scenario: Off state projects pointing finger menu and preview icons without lightning
     Given a default UI projection state
     When the projection renders
     Then icon_asset is "menu-off" and preview_asset is "preview-off"
 
-  Scenario: Active on state projects pointing finger icons and live click rate
+  Scenario: Active on state projects pointing finger with lightning icons and live click rate
     Given a default UI projection state
     When status transitions to On at 155 tenths with Accessibility trusted
     Then icon_asset is "menu-on", preview_asset is "preview-on", and status text contains "15.5/s"
@@ -55,4 +55,9 @@ Feature: Rust-owned menu bar UI projection
     Given a default UI projection state
     When status rate updates from 100 to 125 tenths and projection diffs
     Then the delta contains rate_value "12.5" and omits unchanged version and info_url keys
+
+  Scenario: Sparkle delta projection emits only sparkle coordinates and monotonic sequence
+    Given a default UI projection state
+    When two popup sparkle events arrive at x 140.5 y 210.25 and x 142.0 y 212.0
+    Then the sparkle deltas carry only sparkle_x, sparkle_y, and monotonic sparkle_seq with no full-state keys
 # end ui_projection.feature

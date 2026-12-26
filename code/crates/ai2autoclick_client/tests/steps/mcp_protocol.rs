@@ -171,12 +171,12 @@ async fn call_empty(world: &mut McpWorld, tool: String) {
     world.responses = exchange(msgs).await;
 }
 
-#[then("the tool returns is_on false and click rate 10.0")]
+#[then("the tool returns is_on false and click rate 1.0")]
 fn assert_is_on_false(world: &mut McpWorld) {
     let resp = world.responses.last().expect("response");
     let structured = &resp["result"]["structuredContent"];
     assert_eq!(structured["status"]["is_on"], json!(false));
-    assert_eq!(structured["status"]["clicks_per_sec_tenths"], json!(100));
+    assert_eq!(structured["status"]["clicks_per_sec_tenths"], json!(10));
 }
 
 #[when(expr = "the client calls tool {string} with clicks_per_sec {float}")]

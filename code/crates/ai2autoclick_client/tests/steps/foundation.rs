@@ -5,14 +5,15 @@ use ai2autoclick_client::{
     contract::{
         Accessibility, ClickRateUpdate, Clicking, Empty, Error, Fault, Hotkey,
         HotkeyCaptureOutcome, HotkeyCapturePresentation, HotkeySpec, ModifierFlags, OwnerClosed,
-        Settlement, StartClickingRequest, StartSource, State, StopClickingRequest, StopSource,
+        ScreenPoint, ScreenRect, Settlement, StartClickingRequest, StartSource, State,
+        StopClickingRequest, StopSource, ToggleClickingRequest, Ui, UiSurfaces,
     },
     runtime::{OwnerRuntime, RuntimeDeps},
     scheduler::VirtualClock,
 };
 use ai2autoclick_native::{
     accessibility::AccessibilityApi,
-    clicker::{ClickDevice, GatedClickDevice},
+    clicker::{ClickDevice, ClickExclusion, ClickOutcome, GatedClickDevice},
     hotkey::{HotkeyCallback, HotkeyRegistrar},
 };
 use cucumber::{World, given, then, when};
@@ -49,15 +50,39 @@ impl AccessibilityApi for TestAccessibility {
     }
 }
 
-#[derive(Default)]
 struct TestClickDevice {
     clicks: AtomicUsize,
+    cursor: Mutex<ScreenPoint>,
+}
+
+impl Default for TestClickDevice {
+    fn default() -> Self {
+        Self {
+            clicks: AtomicUsize::new(0),
+            cursor: Mutex::new(ScreenPoint { x: 500.0, y: 500.0 }),
+        }
+    }
+}
+
+impl TestClickDevice {
+    fn set_cursor(&self, point: ScreenPoint) {
+        *self.cursor.lock().expect("cursor lock") = point;
+    }
 }
 
 impl ClickDevice for TestClickDevice {
-    fn emit_left_click(&self) -> Result<(), Fault> {
+    fn cursor_location(&self) -> Result<ScreenPoint, Fault> {
+        Ok(*self.cursor.lock().expect("cursor lock"))
+    }
+
+    fn emit_left_click_at(&self, _point: ScreenPoint) -> Result<ClickOutcome, Fault> {
         self.clicks.fetch_add(1, Ordering::AcqRel);
-        Ok(())
+        Ok(ClickOutcome::Emitted)
+    }
+
+    fn emit_left_click(&self) -> Result<ClickOutcome, Fault> {
+        self.clicks.fetch_add(1, Ordering::AcqRel);
+        Ok(ClickOutcome::Emitted)
     }
 }
 
@@ -114,6 +139,7 @@ struct FoundationWorld {
     last_fault: Arc<Mutex<Option<Fault>>>,
     error_events: Arc<AtomicUsize>,
     closed: Arc<Mutex<Option<OwnerClosed>>>,
+    sparkles: Arc<Mutex<Vec<ScreenPoint>>>,
 }
 
 impl std::fmt::Debug for FoundationWorld {
@@ -135,6 +161,7 @@ impl Default for FoundationWorld {
             last_fault: Arc::new(Mutex::new(None)),
             error_events: Arc::new(AtomicUsize::new(0)),
             closed: Arc::new(Mutex::new(None)),
+            sparkles: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -153,14 +180,18 @@ impl FoundationWorld {
         self.last_fault = Arc::new(Mutex::new(None));
         self.error_events = Arc::new(AtomicUsize::new(0));
         self.closed = Arc::new(Mutex::new(None));
+        self.sparkles = Arc::new(Mutex::new(Vec::new()));
 
-        let gated = Arc::new(GatedClickDevice::new(
+        let exclusion = ClickExclusion::new();
+        let gated = Arc::new(GatedClickDevice::with_exclusion(
             self.accessibility.clone(),
             self.clicks.clone(),
+            exclusion.clone(),
         ));
         let runtime = OwnerRuntime::start(RuntimeDeps {
             accessibility: self.accessibility.clone(),
             click_device: gated,
+            click_exclusion: exclusion,
             hotkey_registrar: self.registrar.clone(),
             clock: self.clock.clone(),
             journal: None,
@@ -200,6 +231,12 @@ impl FoundationWorld {
             .observe_action::<Clicking::Session::Quit::End>(move |closed, _| {
                 *closed_slot.lock().expect("lock") = Some(closed);
             });
+        let sparkle_slot = self.sparkles.clone();
+        runtime
+            .registry()
+            .observe_action::<Ui::Popup::Sparkle::Update>(move |point, _| {
+                sparkle_slot.lock().expect("lock").push(point);
+            });
 
         self.runtime = Some(runtime);
     }
@@ -224,12 +261,13 @@ fn owner_rejecting_hotkey(world: &mut FoundationWorld) {
     world.setup(true, true);
 }
 
-#[then(expr = "the owner status is off at rate 10.0 with hotkey {string}")]
+#[then(expr = "the owner status is off at rate 1.0 with hotkey {string}")]
 fn assert_default_off(world: &mut FoundationWorld, hotkey: String) {
     let status = world.runtime().status();
     assert_eq!(status.is_on, Some(false));
     assert_eq!(status.state, State::Off);
-    assert_eq!(status.clicks_per_sec_tenths, 100);
+    assert_eq!(status.clicks_per_sec_tenths, 10);
+    assert_eq!(status.clicks_per_sec, 1.0);
     assert_eq!(
         status.hotkey.as_ref().map(HotkeySpec::display).as_deref(),
         Some(hotkey.as_str())
@@ -549,6 +587,94 @@ fn assert_recovered_single_error(world: &mut FoundationWorld) {
     assert_eq!(status.state, State::Off);
     assert_eq!(status.is_on, Some(false));
     assert_eq!(world.error_events.load(Ordering::Acquire), 1);
+}
+
+#[when("the popup toggle is triggered")]
+fn popup_toggle(world: &mut FoundationWorld) {
+    world
+        .runtime()
+        .registry()
+        .emit::<Clicking::Session::Toggle::Begin>(ToggleClickingRequest {
+            source: StartSource::Popup,
+        });
+}
+
+#[given(
+    expr = "UI surfaces set popup x {float} y {float} width {float} height {float} and status item x {float} y {float} width {float} height {float}"
+)]
+fn set_ui_surfaces(
+    world: &mut FoundationWorld,
+    px: f64,
+    py: f64,
+    pw: f64,
+    ph: f64,
+    sx: f64,
+    sy: f64,
+    sw: f64,
+    sh: f64,
+) {
+    world
+        .runtime()
+        .registry()
+        .emit::<Ui::Surfaces::Bounds::Update>(UiSurfaces {
+            popup: Some(ScreenRect {
+                x: px,
+                y: py,
+                width: pw,
+                height: ph,
+            }),
+            status_item: Some(ScreenRect {
+                x: sx,
+                y: sy,
+                width: sw,
+                height: sh,
+            }),
+        });
+}
+
+#[given(expr = "cursor moves to x {float} y {float}")]
+#[when(expr = "cursor moves to x {float} y {float}")]
+fn move_cursor(world: &mut FoundationWorld, x: f64, y: f64) {
+    world.clicks.set_cursor(ScreenPoint { x, y });
+}
+
+#[then(
+    expr = "the owner remains on with {int} OS clicks emitted and {int} sparkles observed at x {float} y {float}"
+)]
+fn assert_popup_sparkles(
+    world: &mut FoundationWorld,
+    expected_clicks: usize,
+    expected_sparkles: usize,
+    x: f64,
+    y: f64,
+) {
+    let status = world.runtime().status();
+    assert_eq!(status.is_on, Some(true));
+    assert_eq!(status.state, State::On);
+    assert_eq!(status.click_count, expected_clicks as u64);
+    assert_eq!(world.clicks.clicks.load(Ordering::Acquire), expected_clicks);
+    let sparkles = world.sparkles.lock().expect("lock");
+    assert_eq!(sparkles.len(), expected_sparkles);
+    assert!(sparkles.iter().all(|pt| *pt == ScreenPoint { x, y }));
+}
+
+#[then(
+    expr = "the owner remains on with {int} OS clicks emitted and {int} total sparkles observed"
+)]
+fn assert_clicks_and_total_sparkles(
+    world: &mut FoundationWorld,
+    expected_clicks: usize,
+    expected_sparkles: usize,
+) {
+    let status = world.runtime().status();
+    assert_eq!(status.is_on, Some(true));
+    assert_eq!(status.state, State::On);
+    assert_eq!(status.click_count, expected_clicks as u64);
+    assert_eq!(world.clicks.clicks.load(Ordering::Acquire), expected_clicks);
+    assert_eq!(
+        world.sparkles.lock().expect("lock").len(),
+        expected_sparkles
+    );
 }
 
 fn main() {

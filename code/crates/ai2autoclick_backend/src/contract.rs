@@ -13,7 +13,9 @@ mod journal;
 mod registry;
 mod session;
 
-pub use UiTypes::{AccessibilityPresentation, Projection, WebsiteCompletion};
+pub use UiTypes::{
+    AccessibilityPresentation, Projection, ScreenPoint, ScreenRect, UiSurfaces, WebsiteCompletion,
+};
 pub use hotkey::{
     HotkeyCaptureOutcome, HotkeyCapturePresentation, HotkeyConfigured, HotkeySpec, HotkeyUpdate,
     ModifierFlags,
@@ -32,8 +34,10 @@ pub use session::{
 
 /// Maximum click rate in tenths of a click per second (`200.0` clicks/sec).
 pub const MAX_CLICKS_PER_SEC_TENTHS: u32 = 2000;
-/// Default startup click rate in tenths of a click per second (`10.0` clicks/sec).
-pub const DEFAULT_CLICKS_PER_SEC_TENTHS: u32 = 100;
+/// Default startup click rate in tenths of a click per second (`1.0` clicks/sec).
+pub const DEFAULT_CLICKS_PER_SEC_TENTHS: u32 = 10;
+/// CoreGraphics `kCGEventSourceUserData` tag (`"AI2ACKLK"`) stamped onto every synthetic click.
+pub const SYNTHETIC_CLICK_USER_DATA: i64 = 0x4149_3241_434B_4C4B;
 /// Fixed public product website URL.
 pub const WEBSITE_URL: &str = "https://ai2ac.info";
 
@@ -292,15 +296,15 @@ macro_rules! error_action {
 pub mod Clicking {
     /// Clicking session lifecycle, queries, and request settlement.
     pub mod Session {
-        /// Start clicking (permitted ONLY from Hotkey or MCP).
+        /// Start clicking (permitted ONLY from Hotkey, Popup, or MCP; never MenuBar).
         pub mod Start {
             action!(Begin, super::super::super::StartClickingRequest, true);
         }
-        /// Stop clicking immediately (Hotkey, MenuBar icon click, MCP, or Quit).
+        /// Stop clicking immediately (Hotkey, Popup, MenuBar icon click, MCP, or Quit).
         pub mod Stop {
             action!(Begin, super::super::super::StopClickingRequest, true);
         }
-        /// Toggle clicking via the global hotkey (never from MenuBar).
+        /// Toggle clicking via the global hotkey or popup controls (never from MenuBar).
         pub mod Toggle {
             action!(Begin, super::super::super::ToggleClickingRequest, true);
         }
@@ -430,6 +434,20 @@ pub mod Ui {
         /// The native read-only log window was dismissed.
         pub mod Close {
             action!(End, super::super::super::Empty, false);
+        }
+    }
+    /// CoreGraphics screen bounds of native UI surfaces excluded from synthetic clicking.
+    pub mod Surfaces {
+        /// Update active popup and menu-bar status item bounds.
+        pub mod Bounds {
+            action!(Update, super::super::super::UiSurfaces, true);
+        }
+    }
+    /// Visual sparkle feedback inside the open popup when a synthetic click is skipped over it.
+    pub mod Popup {
+        /// Emit a sparkle burst at the skipped CoreGraphics cursor location.
+        pub mod Sparkle {
+            action!(Update, super::super::super::ScreenPoint, false);
         }
     }
 }

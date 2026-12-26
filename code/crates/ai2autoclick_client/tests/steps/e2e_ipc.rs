@@ -10,7 +10,7 @@ use ai2autoclick_client::{
 };
 use ai2autoclick_native::{
     accessibility::AccessibilityApi,
-    clicker::ClickDevice,
+    clicker::{ClickDevice, ClickExclusion, ClickOutcome},
     hotkey::{HotkeyCallback, HotkeyRegistrar},
     launch::OwnerLauncher,
 };
@@ -38,8 +38,8 @@ impl AccessibilityApi for StaticAccessibility {
 
 struct NoopClicker;
 impl ClickDevice for NoopClicker {
-    fn emit_left_click(&self) -> Result<(), Fault> {
-        Ok(())
+    fn emit_left_click(&self) -> Result<ClickOutcome, Fault> {
+        Ok(ClickOutcome::Emitted)
     }
 }
 
@@ -115,6 +115,7 @@ fn live_owner(world: &mut E2eWorld) {
         RuntimeDeps {
             accessibility: Arc::new(StaticAccessibility(true)),
             click_device: Arc::new(NoopClicker),
+            click_exclusion: ClickExclusion::new(),
             hotkey_registrar: Arc::new(NoopHotkey),
             clock: Arc::new(VirtualClock::default()),
             journal: None,

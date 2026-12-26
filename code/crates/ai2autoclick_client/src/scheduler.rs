@@ -1,8 +1,8 @@
 // scheduler.rs Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute.
 //! Deterministic click scheduler with lock-free click counting, bounded catch-up, and instant stop.
 
-use crate::contract::{Fault, MAX_CLICKS_PER_SEC_TENTHS, interval_for_rate};
-use ai2autoclick_native::clicker::ClickDevice;
+use crate::contract::{Fault, MAX_CLICKS_PER_SEC_TENTHS, ScreenPoint, interval_for_rate};
+use ai2autoclick_native::clicker::{ClickDevice, ClickOutcome};
 use std::{
     sync::{
         Arc, Condvar, Mutex,
@@ -11,6 +11,20 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+/// Minimum spacing between live popup sparkle events (~30 fps cap at 200 cps; 1:1 up to 30 cps).
+pub const MIN_SPARKLE_SPACING_NANOS: u64 = 33_000_000;
+
+/// Summary of one deterministic virtual-time scheduler poll.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PollReport {
+    /// Number of real OS clicks emitted.
+    pub emitted: u64,
+    /// Skipped popup cursor points that should emit sparkle feedback.
+    pub sparkles: Vec<ScreenPoint>,
+    /// Number of clicks skipped over the menu-bar status item.
+    pub skipped_status_item: u64,
+}
 
 /// Monotonic clock boundary for deterministic virtual-time testing and real-time clicking.
 pub trait Clock: Send + Sync {
@@ -147,29 +161,43 @@ impl ClickScheduler {
     }
 
     /// Emit all virtual-time clicks due up to `now_nanos` for deterministic unit tests.
-    pub fn poll_due(&mut self, now_nanos: u64, device: &dyn ClickDevice) -> Result<u64, Fault> {
+    pub fn poll_due(
+        &mut self,
+        now_nanos: u64,
+        device: &dyn ClickDevice,
+    ) -> Result<PollReport, Fault> {
         if !self.active {
-            return Ok(0);
+            return Ok(PollReport::default());
         }
         let Some(interval) = interval_for_rate(self.rate_tenths) else {
             self.next_due_nanos = None;
-            return Ok(0);
+            return Ok(PollReport::default());
         };
         let step = u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
-        let mut emitted = 0_u64;
+        let mut report = PollReport::default();
         while let Some(due) = self.next_due_nanos {
             if due > now_nanos {
                 break;
             }
-            if let Err(fault) = device.emit_left_click() {
-                self.stop();
-                return Err(fault);
+            match device.emit_left_click() {
+                Ok(ClickOutcome::Emitted) => {
+                    self.total_clicks += 1;
+                    report.emitted += 1;
+                }
+                Ok(ClickOutcome::SkippedInPopup(point)) => {
+                    report.sparkles.push(point);
+                }
+                Ok(ClickOutcome::SkippedInStatusItem) => {
+                    report.skipped_status_item += 1;
+                }
+                Err(fault) => {
+                    self.stop();
+                    return Err(fault);
+                }
             }
-            self.total_clicks += 1;
-            emitted += 1;
             self.next_due_nanos = Some(due.saturating_add(step));
         }
-        Ok(emitted)
+        Ok(report)
     }
 
     /// Claim at most one real-time click slot, bounding catch-up forward to `now_nanos + step` when lagging.
@@ -205,21 +233,28 @@ impl ClickScheduler {
         &mut self,
         now_nanos: u64,
         device: &dyn ClickDevice,
-    ) -> Result<u64, Fault> {
+    ) -> Result<Option<ClickOutcome>, Fault> {
         if !self.take_realtime_due(now_nanos) {
-            return Ok(0);
+            return Ok(None);
         }
-        if let Err(fault) = device.emit_left_click() {
-            self.stop();
-            return Err(fault);
+        match device.emit_left_click() {
+            Ok(ClickOutcome::Emitted) => {
+                self.total_clicks += 1;
+                Ok(Some(ClickOutcome::Emitted))
+            }
+            Ok(outcome) => Ok(Some(outcome)),
+            Err(fault) => {
+                self.stop();
+                Err(fault)
+            }
         }
-        self.total_clicks += 1;
-        Ok(1)
     }
 }
 
 /// Callback invoked ONLY when the live background click worker encounters a device fault.
 pub type WorkerFaultReport = Arc<dyn Fn(Fault) + Send + Sync>;
+/// Callback invoked when the live worker skips a click over the open popup (rate-limited to ~30fps).
+pub type WorkerSparkleReport = Arc<dyn Fn(ScreenPoint) + Send + Sync>;
 
 struct WorkerState {
     scheduler: ClickScheduler,
@@ -243,6 +278,7 @@ impl LiveClickWorker {
         clock: Arc<dyn Clock>,
         device: Arc<dyn ClickDevice>,
         click_count: Arc<AtomicU64>,
+        on_sparkle: WorkerSparkleReport,
         on_fault: WorkerFaultReport,
     ) -> Result<Self, std::io::Error> {
         let state = Arc::new(Mutex::new(WorkerState {
@@ -259,6 +295,7 @@ impl LiveClickWorker {
         let handle = thread::Builder::new()
             .name("autoclick-scheduler".into())
             .spawn(move || {
+                let mut last_sparkle_nanos: Option<u64> = None;
                 let mut guard = thread_state.lock().expect("scheduler worker poisoned");
                 loop {
                     if guard.stopping {
@@ -281,9 +318,21 @@ impl LiveClickWorker {
                             drop(guard);
                             if due && thread_active.load(Ordering::Acquire) {
                                 match device.emit_left_click() {
-                                    Ok(()) => {
+                                    Ok(ClickOutcome::Emitted) => {
                                         thread_clicks.fetch_add(1, Ordering::AcqRel);
                                     }
+                                    Ok(ClickOutcome::SkippedInPopup(point)) => {
+                                        let sparkle_now = thread_clock.now_nanos();
+                                        let should_emit = last_sparkle_nanos.is_none_or(|prev| {
+                                            sparkle_now.saturating_sub(prev)
+                                                >= MIN_SPARKLE_SPACING_NANOS
+                                        });
+                                        if should_emit {
+                                            last_sparkle_nanos = Some(sparkle_now);
+                                            on_sparkle(point);
+                                        }
+                                    }
+                                    Ok(ClickOutcome::SkippedInStatusItem) => {}
                                     Err(fault) => {
                                         thread_active.store(false, Ordering::Release);
                                         {

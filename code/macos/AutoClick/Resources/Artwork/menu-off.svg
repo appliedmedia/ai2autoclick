@@ -1,16 +1,15 @@
 <!-- menu-off.svg Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute. -->
 <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" role="img" aria-labelledby="menu-off-title menu-off-description">
   <title id="menu-off-title">AI2AutoClick off</title>
-  <desc id="menu-off-description">Monochrome closed fist silhouette with curled knuckles and folded thumb. Auto-clicking is off.</desc>
+  <desc id="menu-off-description">Monochrome pointing index finger hand silhouette with no lightning bolts. Auto-clicking is off.</desc>
   <defs>
-    <mask id="fist-seams" x="0" y="0" width="24" height="24" maskUnits="userSpaceOnUse">
+    <mask id="pointing-off-seams" x="0" y="0" width="24" height="24" maskUnits="userSpaceOnUse">
       <rect width="24" height="24" fill="#fff"/>
-      <path d="M8.5 6.8V12.8M12.0 6.2V12.8M15.5 6.8V12.8" fill="none" stroke="#000" stroke-width="1.2" stroke-linecap="round"/>
-      <path d="M5.4 13.4H14.6C15.6 13.4 16.2 14.1 16.2 15.0C16.2 15.9 15.6 16.6 14.6 16.6H8.8" fill="none" stroke="#000" stroke-width="1.2" stroke-linecap="round"/>
+      <path d="M12.6 11.8V15.1M14.9 12.9V15.6M17.0 14.2V16.2" fill="none" stroke="#000" stroke-width="0.9" stroke-linecap="round"/>
     </mask>
   </defs>
-  <g id="closed-fist" mask="url(#fist-seams)" fill="#000">
-    <path d="M5.0 9.4C5.0 7.6 6.4 6.4 8.0 6.4C8.4 6.4 8.7 6.5 9.0 6.6C9.5 6.0 10.2 5.7 11.0 5.7C11.5 5.7 12.0 5.8 12.4 6.1C12.9 5.8 13.4 5.7 14.0 5.7C14.8 5.7 15.5 6.1 16.0 6.7C16.3 6.6 16.7 6.5 17.1 6.5C18.5 6.5 19.6 7.7 19.6 9.3V14.4C19.6 18.2 16.7 21.2 12.6 21.2H10.6C7.1 21.2 4.6 18.6 4.6 15.1V10.6C4.6 10.1 4.7 9.7 5.0 9.4Z"/>
+  <g id="pointing-hand" mask="url(#pointing-off-seams)" fill="#000">
+    <path d="M9.4 5.4C9.4 4.3 10.1 3.6 11.0 3.6C11.9 3.6 12.6 4.3 12.6 5.4V11.5H13.4C14.2 11.5 14.8 12.1 14.9 12.8H15.5C16.3 12.8 16.9 13.4 17.0 14.1H17.4C18.2 14.1 18.9 14.8 18.9 15.6V17.6C18.9 20.6 16.6 22.8 13.3 22.8H10.9C8.7 22.8 7.0 21.5 6.2 19.5L4.7 15.9C4.3 15.0 4.7 14.1 5.5 13.7C6.3 13.4 7.1 13.8 7.6 14.5L9.4 17.1V5.4Z"/>
   </g>
 </svg>
 <!-- end menu-off.svg -->

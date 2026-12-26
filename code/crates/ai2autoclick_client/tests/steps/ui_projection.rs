@@ -2,7 +2,7 @@
 //! Fast in-memory Cucumber scenarios verifying Rust-owned menu bar UI projections.
 
 use ai2autoclick_client::{
-    contract::{Fault, ModifierFlags, Projection, State},
+    contract::{Fault, ModifierFlags, Projection, ScreenPoint, State},
     projection::UiProjectionState,
 };
 use cucumber::{World, given, then, when};
@@ -12,6 +12,7 @@ struct UiWorld {
     state: UiProjectionState,
     rendered: Projection,
     delta: Projection,
+    sparkle_deltas: Vec<Projection>,
     before_accessibility: String,
     after_accessibility: String,
 }
@@ -212,6 +213,51 @@ fn assert_delta(world: &mut UiWorld, expected: String) {
     assert_eq!(world.delta.text.get("rate_value"), Some(&expected));
     assert!(!world.delta.text.contains_key("version"));
     assert!(!world.delta.text.contains_key("info_url"));
+}
+
+#[when(expr = "two popup sparkle events arrive at x {float} y {float} and x {float} y {float}")]
+fn emit_two_sparkles(world: &mut UiWorld, x1: f64, y1: f64, x2: f64, y2: f64) {
+    world.sparkle_deltas = vec![
+        world.state.next_sparkle_delta(ScreenPoint { x: x1, y: y1 }),
+        world.state.next_sparkle_delta(ScreenPoint { x: x2, y: y2 }),
+    ];
+}
+
+#[then(
+    "the sparkle deltas carry only sparkle_x, sparkle_y, and monotonic sparkle_seq with no full-state keys"
+)]
+fn assert_sparkle_deltas(world: &mut UiWorld) {
+    assert_eq!(world.sparkle_deltas.len(), 2);
+    let first = &world.sparkle_deltas[0];
+    let second = &world.sparkle_deltas[1];
+    for delta in [first, second] {
+        assert_eq!(delta.text.len(), 3);
+        assert!(delta.flags.is_empty());
+        assert!(!delta.text.contains_key("status"));
+        assert!(!delta.text.contains_key("version"));
+        assert!(!delta.text.contains_key("info_url"));
+    }
+    assert_eq!(
+        first.text.get("sparkle_x").map(String::as_str),
+        Some("140.50")
+    );
+    assert_eq!(
+        first.text.get("sparkle_y").map(String::as_str),
+        Some("210.25")
+    );
+    assert_eq!(first.text.get("sparkle_seq").map(String::as_str), Some("1"));
+    assert_eq!(
+        second.text.get("sparkle_x").map(String::as_str),
+        Some("142.00")
+    );
+    assert_eq!(
+        second.text.get("sparkle_y").map(String::as_str),
+        Some("212.00")
+    );
+    assert_eq!(
+        second.text.get("sparkle_seq").map(String::as_str),
+        Some("2")
+    );
 }
 
 fn main() {

@@ -10,13 +10,15 @@ use crate::{
         HotkeyConfigured, HotkeySpec, HotkeyUpdate, IdGeneration, MAX_CLICKS_PER_SEC_TENTHS,
         ModifierFlags, ObservationSink, OwnerClosed, Registry, RegistryBuilder, Settlement,
         StartClickingRequest, StartSource, StartupError, State, Status, StopClickingRequest,
-        StopSource, ToggleClickingRequest, clamp_stepper_rate_tenths, parse_build_id,
-        parse_ui_click_rate_input,
+        StopSource, ToggleClickingRequest, Ui, UiSurfaces, clamp_stepper_rate_tenths,
+        parse_build_id, parse_ui_click_rate_input,
     },
     scheduler::{ClickScheduler, Clock, LiveClickWorker, SystemClock},
 };
 use ai2autoclick_native::{
-    accessibility::AccessibilityApi, clicker::ClickDevice, hotkey::HotkeyRegistrar,
+    accessibility::AccessibilityApi,
+    clicker::{ClickDevice, ClickExclusion},
+    hotkey::HotkeyRegistrar,
 };
 use std::sync::{
     Arc, Mutex,
@@ -29,6 +31,8 @@ pub struct RuntimeDeps {
     pub accessibility: Arc<dyn AccessibilityApi>,
     /// Accessibility-gated synthetic left-click device.
     pub click_device: Arc<dyn ClickDevice>,
+    /// Shared surface bounds excluded from synthetic clicks, updated by `Ui::Surfaces::Bounds::Update`.
+    pub click_exclusion: ClickExclusion,
     /// Global hotkey registrar (Carbon / CGEventTap in production, mock in unit tests).
     pub hotkey_registrar: Arc<dyn HotkeyRegistrar>,
     /// Monotonic clock source (system clock in production, virtual clock in unit tests).
@@ -45,16 +49,20 @@ impl RuntimeDeps {
     pub fn system(journal: Option<Arc<dyn ActionJournal>>) -> Self {
         let accessibility: Arc<dyn AccessibilityApi> =
             Arc::new(ai2autoclick_native::accessibility::SystemAccessibility);
-        let click_device: Arc<dyn ClickDevice> =
-            Arc::new(ai2autoclick_native::clicker::GatedClickDevice::new(
+        let click_exclusion = ClickExclusion::new();
+        let click_device: Arc<dyn ClickDevice> = Arc::new(
+            ai2autoclick_native::clicker::GatedClickDevice::with_exclusion(
                 accessibility.clone(),
                 Arc::new(ai2autoclick_native::clicker::SystemClickDevice),
-            ));
+                click_exclusion.clone(),
+            ),
+        );
         let hotkey_registrar: Arc<dyn HotkeyRegistrar> =
             Arc::new(ai2autoclick_native::hotkey::SystemHotkeyRegistrar::new());
         Self {
             accessibility,
             click_device,
+            click_exclusion,
             hotkey_registrar,
             clock: Arc::new(SystemClock::new()),
             journal,
@@ -327,7 +335,7 @@ impl OwnerRuntime {
             )?;
         }
 
-        // Clicking::Session::Toggle::Begin (Hotkey ONLY)
+        // Clicking::Session::Toggle::Begin (Hotkey or Popup — never MenuBar)
         {
             let state = state.clone();
             builder.on::<Clicking::Session::Toggle::Begin>(
@@ -339,6 +347,7 @@ impl OwnerRuntime {
                     if currently_on {
                         let source = match request.source {
                             StartSource::Hotkey => StopSource::Hotkey,
+                            StartSource::Popup => StopSource::Popup,
                             StartSource::Mcp => StopSource::Mcp,
                         };
                         events
@@ -618,6 +627,15 @@ impl OwnerRuntime {
             )?;
         }
 
+        // Ui::Surfaces::Bounds::Update (update shared self-surface click exclusion rects)
+        {
+            let exclusion = deps.click_exclusion.clone();
+            builder.on::<Ui::Surfaces::Bounds::Update>(move |surfaces: UiSurfaces, _events| {
+                exclusion.update(surfaces);
+                Ok(())
+            })?;
+        }
+
         builder.require::<Clicking::Session::Query::Begin>();
         builder.require::<Clicking::Session::Start::Begin>();
         builder.require::<Clicking::Session::Stop::Begin>();
@@ -631,6 +649,7 @@ impl OwnerRuntime {
         builder.require::<Hotkey::Capture::Shortcut::Begin>();
         builder.require::<Hotkey::Capture::Shortcut::Progress>();
         builder.require::<Hotkey::Capture::Shortcut::End>();
+        builder.require::<Ui::Surfaces::Bounds::Update>();
 
         let registry = builder.build()?;
         if let Some(observer) = initial_observer {
@@ -644,6 +663,8 @@ impl OwnerRuntime {
 
         // Optionally start live background click worker thread for production runs.
         if deps.spawn_click_worker {
+            let sparkle_state = state.clone();
+            let sparkle_registry = registry.clone();
             let worker_state = state.clone();
             let worker_registry = registry.clone();
             let worker = LiveClickWorker::spawn(
@@ -651,6 +672,15 @@ impl OwnerRuntime {
                 deps.clock.clone(),
                 deps.click_device.clone(),
                 click_count,
+                Arc::new(move |point| {
+                    let active = {
+                        let guard = sparkle_state.lock().expect("owner state poisoned");
+                        guard.status.desired_on && !guard.closing
+                    };
+                    if active {
+                        sparkle_registry.emit::<Ui::Popup::Sparkle::Update>(point);
+                    }
+                }),
                 Arc::new(move |fault| {
                     let status = {
                         let mut guard = worker_state.lock().expect("owner state poisoned");
@@ -699,7 +729,8 @@ impl OwnerRuntime {
 
     /// Deterministically drive any clicks due at the current `Clock` instant (for zero-sleep unit tests).
     ///
-    /// Click counts update atomically without emitting per-click root Actions (zero `action_id` exhaustion).
+    /// Click counts update atomically without emitting per-click root Actions (zero `action_id` exhaustion);
+    /// skipped popup clicks emit `Ui::Popup::Sparkle::Update` deterministically.
     pub fn step_scheduler(&self) -> Result<u64, Fault> {
         let now = self.clock.now_nanos();
         let outcome = {
@@ -707,12 +738,18 @@ impl OwnerRuntime {
             guard.scheduler.poll_due(now, self.click_device.as_ref())
         };
         match outcome {
-            Ok(0) => Ok(0),
-            Ok(emitted) => {
-                let mut guard = self.state.lock().expect("owner state poisoned");
-                guard.click_count.fetch_add(emitted, Ordering::AcqRel);
-                guard.sync_click_count();
-                Ok(emitted)
+            Ok(report) => {
+                if report.emitted > 0 {
+                    let mut guard = self.state.lock().expect("owner state poisoned");
+                    guard
+                        .click_count
+                        .fetch_add(report.emitted, Ordering::AcqRel);
+                    guard.sync_click_count();
+                }
+                for point in report.sparkles {
+                    self.registry.emit::<Ui::Popup::Sparkle::Update>(point);
+                }
+                Ok(report.emitted)
             }
             Err(fault) => {
                 let status = {

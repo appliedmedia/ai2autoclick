@@ -14,7 +14,7 @@ Feature: In-memory MCP JSON-RPC protocol
   Scenario: is_on returns observed status without invoking start
     Given an in-memory MCP service
     When the client calls tool "is_on" with empty arguments
-    Then the tool returns is_on false and click rate 10.0
+    Then the tool returns is_on false and click rate 1.0
 
   Scenario: turn_on accepts optional clicks_per_sec and starts clicking
     Given an in-memory MCP service
