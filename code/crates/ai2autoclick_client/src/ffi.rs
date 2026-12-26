@@ -51,6 +51,7 @@ pub struct NativeScreenRect {
     pub height: f64,
 }
 
+/// Validate and convert an optional UniFFI screen rect into a finite, positive-area `ScreenRect`.
 fn sanitize_screen_rect(rect: Option<NativeScreenRect>) -> Option<ScreenRect> {
     let rect = rect?;
     if !rect.x.is_finite()
@@ -190,6 +191,17 @@ struct HostSink {
 }
 
 impl HostSink {
+    /// Deliver an ephemeral popup sparkle delta over the single `NativeObserver` channel without journaling (`P:A:no_side_channels`).
+    fn deliver_sparkle(&self, point: crate::contract::ScreenPoint) {
+        let delta = self
+            .state
+            .lock()
+            .expect("ui projection lock poisoned")
+            .ui
+            .next_sparkle_delta(point);
+        self.observer.observed(delta.text, delta.flags);
+    }
+
     /// Emit full projection on initial attach and changed-only delta keys on subsequent updates (`P:A:facts_not_state`).
     fn deliver_projection(&self) {
         let outgoing = {
@@ -267,16 +279,6 @@ impl ObservationSink for HostSink {
         if let Ok(Some(snapshot)) = envelope.payload::<Log::History::Snapshot::Update>() {
             let (text, flags) = log::render_log_snapshot(&snapshot, self.uid);
             self.observer.observed(text, flags);
-            return;
-        }
-        if let Ok(Some(point)) = envelope.payload::<Ui::Popup::Sparkle::Update>() {
-            let delta = self
-                .state
-                .lock()
-                .expect("ui projection lock poisoned")
-                .ui
-                .next_sparkle_delta(point);
-            self.observer.observed(delta.text, delta.flags);
             return;
         }
         if let Ok(Some(_)) = envelope.payload::<Ui::LogWindow::Close::End>() {
@@ -397,7 +399,9 @@ impl NativeHost {
             }),
             uid,
         });
-        let deps = RuntimeDeps::system(None);
+        let mut deps = RuntimeDeps::system(None);
+        let sparkle_sink = sink.clone();
+        deps.sparkle_observer = Some(Arc::new(move |point| sparkle_sink.deliver_sparkle(point)));
         // Attach HostSink BEFORE startup actions emit so initial hotkey/startup faults are observed.
         let server = OwnerServer::bind_with_observer(location, readable_path, deps, Some(sink))
             .map_err(|error| NativeHostError::StartupFailed { message: error.0 })?;

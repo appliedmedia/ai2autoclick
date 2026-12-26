@@ -190,6 +190,10 @@ impl UiProjectionState {
         text.insert("status".into(), status_text);
         text.insert("icon_asset".into(), icon_asset.into());
         text.insert("preview_asset".into(), preview_asset.into());
+        text.insert(
+            "toggle_help".into(),
+            "Click to toggle clicking on or off".into(),
+        );
         text.insert("accessibility".into(), "AI2AutoClick".into());
         text.insert("tooltip".into(), self.tooltip_text());
         text.insert("error".into(), self.error.clone());

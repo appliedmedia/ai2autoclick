@@ -38,8 +38,8 @@ impl AccessibilityApi for ToggleAccessibility {
         self.trusted.load(Ordering::Acquire)
     }
 
-    fn request_prompt(&self) -> bool {
-        self.trusted.load(Ordering::Acquire)
+    fn request_prompt(&self) -> Result<bool, Fault> {
+        Ok(self.trusted.load(Ordering::Acquire))
     }
 }
 

@@ -183,6 +183,7 @@ mod macos {
         fn CGEventPost(tap: u32, event: CGEventRef);
     }
 
+    /// Probe the current global cursor location in CoreGraphics top-left display coordinates.
     pub(super) fn cursor_location() -> Result<ScreenPoint, Fault> {
         let probe = unsafe { CGEventCreate(ptr::null()) };
         if probe.is_null() {
@@ -200,6 +201,7 @@ mod macos {
         })
     }
 
+    /// Emit a tagged synthetic left-down and left-up `CGEvent` pair at `point` if Accessibility is trusted.
     pub(super) fn post_left_click_at(point: ScreenPoint) -> Result<ClickOutcome, Fault> {
         if unsafe { AXIsProcessTrusted() == 0 } {
             return Err(Fault::new(

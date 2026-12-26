@@ -31,8 +31,8 @@ impl AccessibilityApi for StaticAccessibility {
     fn is_trusted(&self) -> bool {
         self.0
     }
-    fn request_prompt(&self) -> bool {
-        self.0
+    fn request_prompt(&self) -> Result<bool, Fault> {
+        Ok(self.0)
     }
 }
 
@@ -119,6 +119,7 @@ fn live_owner(world: &mut E2eWorld) {
             hotkey_registrar: Arc::new(NoopHotkey),
             clock: Arc::new(VirtualClock::default()),
             journal: None,
+            sparkle_observer: None,
             spawn_click_worker: false,
         },
     )

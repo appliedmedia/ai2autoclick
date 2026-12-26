@@ -8,7 +8,7 @@
 
 ## Stated goals
 
-* G1:SafeMenuAutoClicker: Users control synthetic left-clicking on macOS with a pointing-finger menu-bar icon (showing four semi-upward fingertip lightning bolts while active and an upper-right `X` badge on error) where clicking the menu-bar icon always immediately stops clicking and never starts it, real clicks on the popup preview icon or status label toggle clicking live while keeping the popup open, synthetic clicks skip our own popup (rendering a non-interactive sparkle burst under the cursor) and menu-bar status item, a configurable `0.0–200.0` clicks/sec rate (`1.0` default, `0.1` increments, `0.0` pauses), and an interactive global shortcut capture button (`⌃⌥C` default, Carbon `GetEventDispatcherTarget()` delivery, live modifier glyphs, click-away/Escape clear to `(none)`).
+* G1:SafeMenuAutoClicker: Users control synthetic left-clicking on macOS with a pointing-finger menu-bar icon (showing four semi-upward fingertip lightning bolts while active and an upper-right `X` badge on error) where clicking the menu-bar icon always immediately stops clicking and never starts it, real clicks on the popup preview icon or status label toggle clicking live while keeping the popup open, synthetic clicks skip our own popup (rendering a non-interactive sparkle burst under the cursor) and menu-bar status item, a configurable `0.0–200.0` clicks/sec rate (`1.0` default, `0.1` increments, `0.0` pauses), and an interactive global shortcut capture button (`⌃⌥C` default, live modifier glyphs, click-away/Escape clear to `(none)`).
 * G2:LocalMcpControl: Local MCP clients inspect status (`is_on` without launching an offline app) and control clicking (`turn_on`, `turn_off`, `set_click_rate`) through the bundled `ai2autoclick-mcp` stdio server over a private same-user Unix socket.
 * G3:AccessibleSetupAndDiagnostics: Users see live status, Accessibility setup (`Click to install` / `Installed`, where clicking Install prompts and opens System Settings → Privacy & Security → Accessibility directly when untrusted), version, website (`https://ai2ac.info`), and current read-only session log from a compact hover panel and dropdown without unsolicited permission prompts.
 
@@ -30,12 +30,14 @@
 
 ## Current assignment
 
-* **Current assignment:** m001s001 — Completed initial conversion and single consolidated triad fix pass on branch `convert-ai2autoclick`.
+* **Current assignment:** m001s001 — Completed UX, icon, hotkey, Accessibility, and popup sparkle updates plus consolidated triad fix pass on branch `ai2ac-ux-updates`.
 
 ## ModelPicker
 
 * Conversion worker: `mod:c85+s85='copilot:gemini-4-neon:long_context:high'` (c85 cross-crate architecture + macOS FFI seam; s85 explicit crate/UI/MCP contract).
-* Triad fix worker: `mod:c85+s90='copilot:gemini-4-neon:long_context:high'` (c85 Carbon main-thread marshaling + concurrency/IPC fixes; s90 verbatim triad findings and exact file/line targets).
+* Conversion triad fix worker: `mod:c85+s90='copilot:gemini-4-neon:long_context:high'` (c85 Carbon main-thread marshaling + concurrency/IPC fixes; s90 verbatim triad findings and exact file/line targets).
+* UX updates implementation worker (`ai2ac-ux-updates`): `mod:c75+s85='copilot:gemini-4-neon:long_context:high'` (c75 Carbon event dispatcher, CoreGraphics event tagging/exclusion, popup sparkle projection; s85 explicit 7-requirement brief + superseding icon spec).
+* UX updates triad fix worker (`ai2ac-ux-updates`): `mod:c80+s90='copilot:gemini-4-neon:long_context:high'` (c80 non-journaled transient sparkle path, AB-BA hotkey lock-order fix, Core Animation transaction timing, non-blocking LaunchServices open; s90 verbatim ARCH/PROC/QUAL findings).
 
 ## TRD
 
@@ -43,7 +45,7 @@
   * 1.1. Product: AI2AutoClick (`appliedmedia/ai2autoclick`, bundle ID `com.appliedmedia.AutoClick`, executable `ai2ac`, MCP server `ai2autoclick-mcp`).
   * 1.2. EXPLICITLY NOT DOING: No network cloud backend, no legacy digest algorithms, no background Accessibility prompting on startup or hover, no app launching during automated tests, and no edits outside this assigned worktree.
 * 2. Architecture
-  * 2.1. Three runtime artifacts (`P:T:three_artifacts`): `ai2autoclick_backend` (empty default features, `contract`, `mcp-schema`), `ai2autoclick_client` (single owner, lock-free atomic click counter + bounded-catchup `ClickScheduler`, private Unix IPC, SHA-256 `ActionJournal`, UniFFI delta-projecting `NativeHost`, `ai2autoclick-mcp`), and `ai2autoclick_native` (macOS Accessibility, `CGEventPost` clicker, main-thread Carbon / retained-runloop `CGEventTap` global hotkey, login-session identity, bundle launcher).
+  * 2.1. Three runtime artifacts (`P:T:three_artifacts`): `ai2autoclick_backend` (empty default features, `contract`, `mcp-schema`), `ai2autoclick_client` (single owner, lock-free atomic click counter + bounded-catchup `ClickScheduler` with 30ms transient sparkle coalescing, private Unix IPC, SHA-256 `ActionJournal`, UniFFI delta-projecting `NativeHost`, `ai2autoclick-mcp`), and `ai2autoclick_native` (macOS Accessibility with non-blocking `LSOpenCFURLRef` System Settings deep-link on explicit Install, `CGEventPost` clicker stamping `SYNTHETIC_CLICK_USER_DATA` with self-surface `ClickExclusion`, main-thread Carbon `GetEventDispatcherTarget()` / retained-runloop `CGEventTap` global hotkey with lock-free FFI handoff, login-session identity, bundle launcher).
   * 2.2. Strict 4-segment `Area:Thing:Operation:Moment` Actions (`P:ID:genus_form`) enforcing leaf words `Begin`, `Progress`, `End`, `Update`, `Raise` and `build-id` (`30000 + revision`) in `_genus`.
   * 2.3. Thin Swift shell (`code/macos/AutoClick`) rendering Rust-projected delta text/flags without clamping, formatting, or folding domain state.
 
@@ -54,7 +56,27 @@
 
 ## Review findings
 
-* **Triad batch identity:** branch `convert-ai2autoclick`, comparison base `3bcae86`, `triad_input_sha` `9ea62fa8d2a11ef6f7ceaea8f464871f0fce4597134fe1e999b68305f905155c`.
+* **UX updates triad batch identity:** branch `ai2ac-ux-updates`, comparison base `7983a25`, `triad_input_sha` `21c02056e888870a5c5742dc56884d4b656762d35e4db5d739fad610c6b87e6e`.
+* **Pre-triad receipts on `21c02056e888870a5c5742dc56884d4b656762d35e4db5d739fad610c6b87e6e`:**
+  * `cargo xtask sanity`: exit 0, 19/19 in-memory scenarios in `4.49s`.
+  * `cargo xtask check`: exit 0, 88 Rust Cucumber scenarios (85 in-memory = `96.6%`, 3 E2E, 0 app launches) + 6 Swift AppKit contract groups in `63.02s`.
+  * `cargo xtask build --profile release`: exit 0, 19 artifacts in `33.69s`, signed `target/ai2ac/AI2AutoClick.app` (`Developer ID Application: Applied Media (BCBHVE4Q7Y)`), verified with `codesign --verify --deep --strict`.
+* **UX updates ARCH (`msg_3b0323c3504d`), PROC (`msg_78bd6b049f8b`), and QUAL (`msg_ddfdaf39ce6f`) consolidated dispositions:**
+  * ARCH-1 / QUAL-3 [HIGH]: Fixed — removed `Ui::Popup::Sparkle::Update` from the journaled Actions contract (`P:ID:genus_form:unused`) and routed ephemeral popup sparkle bursts through `RuntimeDeps::sparkle_observer` -> `HostSink::deliver_sparkle` over the single `NativeObserver` channel (`P:A:no_side_channels` transient animation), eliminating `FileJournal` fsync floods and `action_id` exhaustion; unified 30ms (`MIN_SPARKLE_SPACING_NANOS = 30_000_000`) coalescing across both `ClickScheduler::poll_due` and `LiveClickWorker`.
+  * ARCH-2 / QUAL-1 [HIGH]: Fixed — wrapped attaching `container` and adding all three Core Animation groups (`ringBurst`, `raysBurst`, `coreFade`) inside one `CATransaction.begin()...commit()` so the completion block fires at 0.35s rather than 0ms; added `clearPopupSparkles()` on `popoverWillClose`, `popoverDidClose`, and `quit()`.
+  * ARCH-3 / QUAL-2 [HIGH/MEDIUM]: Fixed — detached previous registration under `SystemHotkeyRegistrar.inner`, dropped the mutex BEFORE calling `run_on_main_thread` / `register_carbon` / `register_fn_tap` / `clear()`, and committed or rolled back under a re-acquired lock guarded by a `generation` + `closed` fence.
+  * ARCH-4 [MEDIUM]: Fixed — subscribed `MenuBarController` to `NSApplication.didChangeScreenParametersNotification` (cleaned up in `deinit`) to refresh `UpdateUiSurfaces` after display or resolution changes.
+  * ARCH-5 [LOW]: Fixed — projected `toggle_help` from `UiProjectionState::render()` and removed the hardcoded toggle tooltip/accessibility copy from `MenuBarController.swift`.
+  * QUAL-4 [HIGH]: Fixed — returned early on synthetic mouse events in `ClickableImageView`, `ClickableStatusLabel`, and `StatusHoverLink` without clearing `pressed` or calling `cancelMousePress()`.
+  * QUAL-5 [MEDIUM]: Fixed — replaced blocking `/usr/bin/open` in `accessibility.rs` with non-blocking LaunchServices `LSOpenCFURLRef`, returning `Result<bool, Fault>` and dispatching failures via `Error::Native::Accessibility::Raise`.
+  * QUAL-6 [MEDIUM]: Fixed — bypassed `currentEvent()` synthetic filtering for Accessibility presses (`preview`/`statusLine` `accessibilityPerformPress` and status button AX custom action) while guarding mouse-driven popover actions (`hotkeyButtonPressed`, `installAccessibilityPressed`, `showInfo`, `showLog`, `quit`, `rateStepperChanged`).
+  * QUAL-7 [MEDIUM]: Fixed — added tests for 30 cps / 200 cps `ClickScheduler` and zero-sleep `LiveClickWorker` sparkle throttling, 100k+ sustained popup sparkles with zero errors, Accessibility prompt launch error dispatch, RunLoop-pumped sparkle persistence and cleanup, interleaved synthetic+real mouse presses, AX presses with stale synthetic `currentEvent()`, secondary-monitor `cgScreenRect` conversion, and `didChangeScreenParametersNotification`.
+  * PROC-1 [MEDIUM]: Fixed — recorded this `ai2ac-ux-updates` batch identity, ModelPicker records, pre-triad receipts, and all ARCH/PROC/QUAL dispositions here and updated `milestone.py.yaml` branch to `ai2ac-ux-updates`.
+  * PROC-2 [MEDIUM]: Fixed — refreshed `code/README.md` timestamps to `2026-12-25` and replaced technical jargon with plain everyday English.
+  * PROC-3 [LOW]: Fixed — moved `GetEventDispatcherTarget()` from `G1:SafeMenuAutoClicker` to `## TRD` (`2.1`).
+  * PROC-4 [LOW]: Fixed — updated `code/macos/AutoClick/README.md` and `code/crates/ai2autoclick_native/README.md` and added Rustdoc to `sanitize_screen_rect`, `macos::cursor_location`, and `macos::post_left_click_at`.
+
+* **Prior conversion triad batch identity:** branch `convert-ai2autoclick`, comparison base `3bcae86`, `triad_input_sha` `9ea62fa8d2a11ef6f7ceaea8f464871f0fce4597134fe1e999b68305f905155c`.
 * **Pre-triad receipts on `9ea62fa8d2a11ef6f7ceaea8f464871f0fce4597134fe1e999b68305f905155c`:**
   * `cargo xtask sanity`: exit 0, 12/12 in-memory scenarios in `2.26s`.
   * `cargo xtask check`: exit 0, 69 Rust Cucumber scenarios (66 in-memory = `95.7%`, 3 E2E, 0 app launches) + 5 Swift AppKit contract groups in `51.70s`; signed `target/ai2ac/AI2AutoClick.app` (`Developer ID Application: Applied Media (BCBHVE4Q7Y)`).

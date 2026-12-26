@@ -122,4 +122,18 @@ Feature: AI2AutoClick core owner foundation
     When the global hotkey triggers
     And virtual time advances by 2000ms and scheduler steps
     Then the owner remains on with 0 OS clicks emitted and 0 total sparkles observed
+
+  Scenario: Sustained popup sparkles at 200 clicks per second coalesce without exhausting action_id
+    Given an in-memory owner with Accessibility trusted
+    And popup surface is at x 100 y 40 width 264 height 276
+    And cursor moves to x 180 y 150
+    And the click rate is set to 2000 tenths
+    When the popup toggle is triggered
+    And virtual time advances by 3000000ms and scheduler steps
+    Then the owner remains on with 0 OS clicks, 100001 coalesced sparkles, and zero error events
+
+  Scenario: Failed System Settings launch during Accessibility Install dispatches an accessibility error
+    Given an in-memory owner whose Accessibility prompt fails to open System Settings
+    When Accessibility Install is dispatched
+    Then an accessibility error "accessibility_settings_open_failed" is observed
 # end foundation.feature

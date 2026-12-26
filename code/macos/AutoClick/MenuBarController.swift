@@ -30,7 +30,7 @@ final class MenuContentView: NSView {
 
 @MainActor
 final class ClickableImageView: NSImageView {
-    var onClick: ((NSEvent?) -> Void)?
+    var onClick: ((NSEvent?, Bool) -> Void)?
     private var pressed = false
 
     override init(frame frameRect: NSRect) {
@@ -47,32 +47,28 @@ final class ClickableImageView: NSImageView {
     override func accessibilityRole() -> NSAccessibility.Role? { .button }
 
     override func mouseDown(with event: NSEvent) {
-        guard !MenuBarController.isSyntheticClick(event) else {
-            pressed = false
-            return
-        }
+        if MenuBarController.isSyntheticClick(event) { return }
         pressed = bounds.contains(convert(event.locationInWindow, from: nil))
     }
 
     override func mouseUp(with event: NSEvent) {
-        let follow = pressed
-            && !MenuBarController.isSyntheticClick(event)
-            && bounds.contains(convert(event.locationInWindow, from: nil))
+        if MenuBarController.isSyntheticClick(event) { return }
+        let follow = pressed && bounds.contains(convert(event.locationInWindow, from: nil))
         pressed = false
         if follow {
-            onClick?(event)
+            onClick?(event, false)
         }
     }
 
     override func accessibilityPerformPress() -> Bool {
-        onClick?(nil)
+        onClick?(nil, true)
         return true
     }
 }
 
 @MainActor
 final class ClickableStatusLabel: NSTextField {
-    var onClick: ((NSEvent?) -> Void)?
+    var onClick: ((NSEvent?, Bool) -> Void)?
     private var pressed = false
 
     static func make() -> ClickableStatusLabel {
@@ -92,25 +88,21 @@ final class ClickableStatusLabel: NSTextField {
     override func accessibilityRole() -> NSAccessibility.Role? { .button }
 
     override func mouseDown(with event: NSEvent) {
-        guard !MenuBarController.isSyntheticClick(event) else {
-            pressed = false
-            return
-        }
+        if MenuBarController.isSyntheticClick(event) { return }
         pressed = bounds.contains(convert(event.locationInWindow, from: nil))
     }
 
     override func mouseUp(with event: NSEvent) {
-        let follow = pressed
-            && !MenuBarController.isSyntheticClick(event)
-            && bounds.contains(convert(event.locationInWindow, from: nil))
+        if MenuBarController.isSyntheticClick(event) { return }
+        let follow = pressed && bounds.contains(convert(event.locationInWindow, from: nil))
         pressed = false
         if follow {
-            onClick?(event)
+            onClick?(event, false)
         }
     }
 
     override func accessibilityPerformPress() -> Bool {
-        onClick?(nil)
+        onClick?(nil, true)
         return true
     }
 }
@@ -147,24 +139,19 @@ private final class StatusHoverLink: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
-        guard !MenuBarController.isSyntheticClick(event) else {
-            cancelMousePress()
-            return
-        }
+        if MenuBarController.isSyntheticClick(event) { return }
         pressed = isEnabled && contains(event)
         highlight(pressed)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard !MenuBarController.isSyntheticClick(event) else {
-            cancelMousePress()
-            return
-        }
+        if MenuBarController.isSyntheticClick(event) { return }
         highlight(pressed && isEnabled && contains(event))
     }
 
     override func mouseUp(with event: NSEvent) {
-        let follow = pressed && isEnabled && !MenuBarController.isSyntheticClick(event) && contains(event)
+        if MenuBarController.isSyntheticClick(event) { return }
+        let follow = pressed && isEnabled && contains(event)
         cancelMousePress()
         if follow { _ = sendAction(action, to: target) }
     }
@@ -441,6 +428,7 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
     private var captureMonitor: Any?
     private var popoverWindowObservers: [NSObjectProtocol] = []
     private var statusWindowObservers: [NSObjectProtocol] = []
+    private var screenParametersObserver: NSObjectProtocol?
     private weak var observedStatusWindow: NSWindow?
     private var lastReportedPopup: NativeScreenRect?
     private var lastReportedStatusItem: NativeScreenRect?
@@ -553,16 +541,16 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
 
         preview.imageScaling = .scaleProportionallyDown
         preview.setAccessibilityRole(.button)
-        preview.onClick = { [weak self] event in
-            self?.handlePopupToggleClick(event: event)
+        preview.onClick = { [weak self] event, fromAccessibility in
+            self?.handlePopupToggleClick(event: event, fromAccessibility: fromAccessibility)
         }
 
         statusLine.frame = NSRect(x: 14, y: 128, width: Self.popoverWidth - 28, height: 20)
         statusLine.alignment = .center
         statusLine.font = .systemFont(ofSize: 13, weight: .semibold)
         statusLine.setAccessibilityRole(.button)
-        statusLine.onClick = { [weak self] event in
-            self?.handlePopupToggleClick(event: event)
+        statusLine.onClick = { [weak self] event, fromAccessibility in
+            self?.handlePopupToggleClick(event: event, fromAccessibility: fromAccessibility)
         }
 
         rateLabel.frame = NSRect(x: 14, y: 100, width: 112, height: 18)
@@ -638,6 +626,14 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
         button.toolTip = nil
         button.isEnabled = false
 
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reportUiSurfaces() }
+        }
+
         if images.count != 6 {
             emit(.rendererFailed)
         }
@@ -645,6 +641,7 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
 
     deinit {
         if let captureMonitor { NSEvent.removeMonitor(captureMonitor) }
+        if let screenParametersObserver { NotificationCenter.default.removeObserver(screenParametersObserver) }
         for observer in popoverWindowObservers { NotificationCenter.default.removeObserver(observer) }
         for observer in statusWindowObservers { NotificationCenter.default.removeObserver(observer) }
         hoverTimer?.invalidate()
@@ -653,7 +650,11 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
     // MARK: - Status bar click (ALWAYS stops, NEVER starts)
 
     @objc func statusIconClicked() {
-        if Self.isSyntheticClick(currentEvent()) { return }
+        activateStatusIcon(checkSynthetic: true)
+    }
+
+    private func activateStatusIcon(checkSynthetic: Bool) {
+        if checkSynthetic && Self.isSyntheticClick(currentEvent()) { return }
         hideStatusHover()
         emit(.stopFromMenuBar)
         guard hasProjection else { return }
@@ -664,11 +665,13 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
         }
     }
 
-    // MARK: - Popup preview/status toggle (real clicks only; popover stays open)
+    // MARK: - Popup preview/status toggle (real clicks & Accessibility only; popover stays open)
 
-    func handlePopupToggleClick(event: NSEvent? = nil) {
-        let activeEvent = event ?? currentEvent()
-        if Self.isSyntheticClick(activeEvent) { return }
+    func handlePopupToggleClick(event: NSEvent? = nil, fromAccessibility: Bool = false) {
+        if !fromAccessibility {
+            let activeEvent = event ?? currentEvent()
+            if Self.isSyntheticClick(activeEvent) { return }
+        }
         if isCapturingHotkey {
             isCapturingHotkey = false
             stopCaptureMonitor()
@@ -707,11 +710,13 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
             stopCaptureMonitor()
             emit(.clearHotkeyCapture)
         }
+        clearPopupSparkles()
         detachPopoverWindowObservers()
         reportUiSurfaces(forcePopupClosed: true)
     }
 
     func popoverDidClose(_ notification: Notification) {
+        clearPopupSparkles()
         detachPopoverWindowObservers()
         reportUiSurfaces(forcePopupClosed: true)
     }
@@ -800,6 +805,14 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
 
     // MARK: - Non-interactive popup sparkle burst animation
 
+    private func clearPopupSparkles() {
+        guard let sublayers = popover.contentViewController?.view.layer?.sublayers else { return }
+        for layer in sublayers where layer.name == "ai2ac.sparkle" {
+            layer.removeAllAnimations()
+            layer.removeFromSuperlayer()
+        }
+    }
+
     private func triggerPopupSparkle(cgPoint: NSPoint) {
         let open = popover.isShown || (popupScreenRectOverride?() != nil)
         guard open,
@@ -853,7 +866,6 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
         ringGroup.timingFunction = CAMediaTimingFunction(name: .easeOut)
         ringGroup.fillMode = .forwards
         ringGroup.isRemovedOnCompletion = false
-        ring.add(ringGroup, forKey: "ringBurst")
         container.addSublayer(ring)
 
         // 8 radiating burst rays
@@ -888,7 +900,6 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
         raysGroup.timingFunction = CAMediaTimingFunction(name: .easeOut)
         raysGroup.fillMode = .forwards
         raysGroup.isRemovedOnCompletion = false
-        rays.add(raysGroup, forKey: "raysBurst")
         container.addSublayer(rays)
 
         // Center spark dot
@@ -902,17 +913,21 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
         coreFade.duration = 0.22
         coreFade.fillMode = .forwards
         coreFade.isRemovedOnCompletion = false
-        core.add(coreFade, forKey: "coreFade")
         container.addSublayer(core)
 
+        // Attach container AND add all animations inside the same CATransaction so completion fires at 0.35s, not 0ms (ARCH-2/QUAL-1).
         CATransaction.begin()
+        CATransaction.setAnimationDuration(duration)
         CATransaction.setCompletionBlock { [weak container] in
             container?.removeFromSuperlayer()
         }
         hostLayer.addSublayer(container)
+        ring.add(ringGroup, forKey: "ringBurst")
+        rays.add(raysGroup, forKey: "raysBurst")
+        core.add(coreFade, forKey: "coreFade")
         CATransaction.commit()
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.1) { [weak container] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.15) { [weak container] in
             container?.removeFromSuperlayer()
         }
 
@@ -1020,6 +1035,7 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
     }
 
     @objc func rateStepperChanged() {
+        if Self.isSyntheticClick(currentEvent()) { return }
         if isCapturingHotkey {
             isCapturingHotkey = false
             stopCaptureMonitor()
@@ -1031,6 +1047,7 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
     // MARK: - Hotkey capture control
 
     @objc func hotkeyButtonPressed() {
+        if Self.isSyntheticClick(currentEvent()) { return }
         if isCapturingHotkey {
             isCapturingHotkey = false
             stopCaptureMonitor()
@@ -1156,6 +1173,7 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
     // MARK: - Other popover actions
 
     @objc func installAccessibilityPressed() {
+        if Self.isSyntheticClick(currentEvent()) { return }
         if isCapturingHotkey {
             isCapturingHotkey = false
             stopCaptureMonitor()
@@ -1167,6 +1185,7 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
     }
 
     @objc func showInfo() {
+        if Self.isSyntheticClick(currentEvent()) { return }
         if isCapturingHotkey {
             isCapturingHotkey = false
             stopCaptureMonitor()
@@ -1176,6 +1195,7 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
     }
 
     @objc func showLog() {
+        if Self.isSyntheticClick(currentEvent()) { return }
         if isCapturingHotkey {
             isCapturingHotkey = false
             stopCaptureMonitor()
@@ -1186,9 +1206,11 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
     }
 
     @objc func quit() {
+        if Self.isSyntheticClick(currentEvent()) { return }
         // Clear capture state BEFORE closing popover so popoverWillClose does not emit ClearHotkeyCapture (QUAL-12).
         isCapturingHotkey = false
         stopCaptureMonitor()
+        clearPopupSparkles()
         detachPopoverWindowObservers()
         reportUiSurfaces(forcePopupClosed: true)
         suspendStatusHoverForQuit()
@@ -1249,6 +1271,7 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
         guard let status = renderedText["status"],
               let asset = renderedText["icon_asset"],
               let previewAsset = renderedText["preview_asset"],
+              let toggleHelp = renderedText["toggle_help"],
               let accessible = renderedText["accessibility"],
               let tooltip = renderedText["tooltip"],
               let version = renderedText["version"],
@@ -1295,14 +1318,14 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
 
         if button.image !== image { button.image = image }
         if preview.image !== largeImage { preview.image = largeImage }
-        preview.toolTip = "Click to toggle clicking on or off"
+        preview.toolTip = toggleHelp
         preview.setAccessibilityLabel(status)
-        preview.setAccessibilityHelp("Click to toggle clicking on or off")
+        preview.setAccessibilityHelp(toggleHelp)
 
         statusLine.stringValue = status
         statusLine.toolTip = tooltip
         statusLine.setAccessibilityLabel(status)
-        statusLine.setAccessibilityHelp("Click to toggle clicking on or off")
+        statusLine.setAccessibilityHelp(toggleHelp)
         versionLine.stringValue = version
 
         rateLabel.stringValue = rateLabelText
@@ -1385,7 +1408,7 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
         button.setAccessibilityCustomActions([
             NSAccessibilityCustomAction(name: openMenu, handler: { [weak self] in
                 guard let self else { return false }
-                self.statusIconClicked()
+                self.activateStatusIcon(checkSynthetic: false)
                 return true
             }),
         ])

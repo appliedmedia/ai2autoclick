@@ -43,7 +43,15 @@ impl SystemHotkeyRegistrar {
 #[cfg(target_os = "macos")]
 impl Drop for SystemHotkeyRegistrar {
     fn drop(&mut self) {
-        self.unregister();
+        let taken = {
+            let Ok(mut state) = self.inner.lock() else {
+                return;
+            };
+            state.closed = true;
+            state.generation = state.generation.wrapping_add(1);
+            state.take_active()
+        };
+        taken.clear();
     }
 }
 
@@ -53,8 +61,23 @@ impl HotkeyRegistrar for SystemHotkeyRegistrar {
         if let Some(ref candidate) = spec {
             candidate.validate()?;
         }
-        let mut state = self.inner.lock().expect("hotkey registrar poisoned");
-        let previous = state.clear();
+        // Snapshot and detach prior registration under lock, then drop lock BEFORE main-thread FFI (ARCH-3/QUAL-2).
+        let (my_gen, old_active, previous) = {
+            let mut state = self.inner.lock().expect("hotkey registrar poisoned");
+            if state.closed {
+                return Err(Fault::new(
+                    "hotkey_registrar_closed",
+                    "Hotkey registrar is shutting down.",
+                    false,
+                ));
+            }
+            state.generation = state.generation.wrapping_add(1);
+            let my_gen = state.generation;
+            let (old_active, previous) = state.detach_for_update();
+            (my_gen, old_active, previous)
+        };
+        old_active.clear();
+
         let Some(spec) = spec else {
             return Ok(());
         };
@@ -65,23 +88,57 @@ impl HotkeyRegistrar for SystemHotkeyRegistrar {
         };
         match registered {
             Ok(active) => {
-                state.active = active;
-                state.spec = Some(spec);
-                state.callback = Some(on_trigger);
+                let stale = {
+                    let mut state = self.inner.lock().expect("hotkey registrar poisoned");
+                    if state.closed || state.generation != my_gen {
+                        Some((state.closed, active))
+                    } else {
+                        state.active = active;
+                        state.spec = Some(spec);
+                        state.callback = Some(on_trigger);
+                        None
+                    }
+                };
+                if let Some((closed, stale_active)) = stale {
+                    // Release lock BEFORE clearing superseded OS registration.
+                    stale_active.clear();
+                    if closed {
+                        return Err(Fault::new(
+                            "hotkey_registrar_closed",
+                            "Hotkey registrar is shutting down.",
+                            false,
+                        ));
+                    }
+                }
                 Ok(())
             }
             Err(fault) => {
-                // Attempt to restore the previous OS registration so failed updates never silently drop it.
-                if let Some((prev_spec, prev_cb)) = previous {
+                // Attempt to restore previous OS registration WITHOUT holding self.inner across FFI.
+                let should_restore = {
+                    let state = self.inner.lock().expect("hotkey registrar poisoned");
+                    !state.closed && state.generation == my_gen
+                };
+                if should_restore && let Some((prev_spec, prev_cb)) = previous {
                     let restored = if prev_spec.fn_key {
                         macos::register_fn_tap(prev_spec.clone(), prev_cb.clone())
                     } else {
                         macos::register_carbon(prev_spec.clone(), prev_cb.clone())
                     };
                     if let Ok(active) = restored {
-                        state.active = active;
-                        state.spec = Some(prev_spec);
-                        state.callback = Some(prev_cb);
+                        let stale = {
+                            let mut state = self.inner.lock().expect("hotkey registrar poisoned");
+                            if state.closed || state.generation != my_gen {
+                                Some(active)
+                            } else {
+                                state.active = active;
+                                state.spec = Some(prev_spec);
+                                state.callback = Some(prev_cb);
+                                None
+                            }
+                        };
+                        if let Some(stale_active) = stale {
+                            stale_active.clear();
+                        }
                     }
                 }
                 Err(fault)
@@ -94,6 +151,7 @@ impl HotkeyRegistrar for SystemHotkeyRegistrar {
             let Ok(mut state) = self.inner.lock() else {
                 return;
             };
+            state.generation = state.generation.wrapping_add(1);
             state.take_active()
         };
         taken.clear();
@@ -432,15 +490,18 @@ mod macos {
         pub(super) active: ActiveHotkey,
         pub(super) spec: Option<HotkeySpec>,
         pub(super) callback: Option<HotkeyCallback>,
+        pub(super) generation: u64,
+        pub(super) closed: bool,
     }
 
     impl RegistrarState {
-        pub(super) fn clear(&mut self) -> Option<(HotkeySpec, HotkeyCallback)> {
+        pub(super) fn detach_for_update(
+            &mut self,
+        ) -> (ActiveHotkey, Option<(HotkeySpec, HotkeyCallback)>) {
             let active = std::mem::take(&mut self.active);
-            active.clear();
             let spec = self.spec.take();
             let cb = self.callback.take();
-            spec.zip(cb)
+            (active, spec.zip(cb))
         }
 
         pub(super) fn take_active(&mut self) -> ActiveHotkey {

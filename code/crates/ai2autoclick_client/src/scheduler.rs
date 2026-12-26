@@ -12,8 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Minimum spacing between live popup sparkle events (~30 fps cap at 200 cps; 1:1 up to 30 cps).
-pub const MIN_SPARKLE_SPACING_NANOS: u64 = 33_000_000;
+/// Minimum spacing between popup sparkle notifications (30 ms: 1:1 up to 30 cps with jitter margin, ~33 fps cap at 200 cps).
+pub const MIN_SPARKLE_SPACING_NANOS: u64 = 30_000_000;
 
 /// Summary of one deterministic virtual-time scheduler poll.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -88,6 +88,7 @@ pub struct ClickScheduler {
     active: bool,
     rate_tenths: u32,
     next_due_nanos: Option<u64>,
+    last_sparkle_nanos: Option<u64>,
     total_clicks: u64,
 }
 
@@ -98,6 +99,7 @@ impl ClickScheduler {
             active: false,
             rate_tenths: initial_rate_tenths.min(MAX_CLICKS_PER_SEC_TENTHS),
             next_due_nanos: None,
+            last_sparkle_nanos: None,
             total_clicks: 0,
         }
     }
@@ -105,6 +107,7 @@ impl ClickScheduler {
     /// Start clicking at `now_nanos`; schedules the first click immediately when rate > 0.
     pub fn start(&mut self, now_nanos: u64) {
         self.active = true;
+        self.last_sparkle_nanos = None;
         self.next_due_nanos = interval_for_rate(self.rate_tenths).map(|_| now_nanos);
     }
 
@@ -112,6 +115,18 @@ impl ClickScheduler {
     pub fn stop(&mut self) {
         self.active = false;
         self.next_due_nanos = None;
+        self.last_sparkle_nanos = None;
+    }
+
+    /// Coalesce popup sparkle notifications to at most one per `MIN_SPARKLE_SPACING_NANOS`.
+    pub fn should_emit_sparkle(&mut self, now_nanos: u64) -> bool {
+        let emit = self
+            .last_sparkle_nanos
+            .is_none_or(|prev| now_nanos.saturating_sub(prev) >= MIN_SPARKLE_SPACING_NANOS);
+        if emit {
+            self.last_sparkle_nanos = Some(now_nanos);
+        }
+        emit
     }
 
     /// Update the active click rate (`0` pauses cleanly while remaining active).
@@ -185,7 +200,9 @@ impl ClickScheduler {
                     report.emitted += 1;
                 }
                 Ok(ClickOutcome::SkippedInPopup(point)) => {
-                    report.sparkles.push(point);
+                    if self.should_emit_sparkle(due) {
+                        report.sparkles.push(point);
+                    }
                 }
                 Ok(ClickOutcome::SkippedInStatusItem) => {
                     report.skipped_status_item += 1;
@@ -304,6 +321,7 @@ impl LiveClickWorker {
                     let now = thread_clock.now_nanos();
                     match guard.scheduler.wait_duration(now) {
                         None => {
+                            last_sparkle_nanos = None;
                             guard = thread_wake.wait(guard).expect("scheduler worker poisoned");
                         }
                         Some(wait) if !wait.is_zero() => {

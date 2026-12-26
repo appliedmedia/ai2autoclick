@@ -54,4 +54,20 @@ Feature: Deterministic virtual-clock click scheduler
     And the scheduler is started at 0ms
     When virtual time jumps by 5000ms and real-time poll runs once
     Then total clicks emitted is 1 and next wait is 100ms
+
+  Scenario: Skipped popup clicks at 30 clicks per second emit one sparkle per click
+    Given a popup-skipping scheduler at 300 tenths
+    And the scheduler is started at 0ms
+    When virtual time advances by 100ms and scheduler polls
+    Then total clicks emitted is 0 and sparkles emitted is 4
+
+  Scenario: Skipped popup clicks at 200 clicks per second coalesce to 30ms sparkle spacing
+    Given a popup-skipping scheduler at 2000 tenths
+    And the scheduler is started at 0ms
+    When virtual time advances by 120ms and scheduler polls
+    Then total clicks emitted is 0 and sparkles emitted is 5
+
+  Scenario: LiveClickWorker throttles 200 clicks per second popup sparkles while passing 30 clicks per second one-to-one
+    When a live worker runs 10 skipped popup clicks at 300 tenths and 25 skipped popup clicks at 2000 tenths
+    Then live worker sparkles are 10 at 30 clicks per second and 5 at 200 clicks per second with 0 OS clicks
 # end scheduler.feature

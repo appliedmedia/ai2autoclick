@@ -18,7 +18,7 @@ cycles:
         status: in_progress
         assignment:
           owner: Copilot
-          branch: convert-ai2autoclick
+          branch: ai2ac-ux-updates
         next_action: Run cargo xtask sanity, cargo xtask check, and cargo xtask build --profile release and verify clean status.
         timings:
           epoch_begin: 1798170706

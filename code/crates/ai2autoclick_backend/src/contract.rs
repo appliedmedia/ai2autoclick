@@ -443,13 +443,6 @@ pub mod Ui {
             action!(Update, super::super::super::UiSurfaces, true);
         }
     }
-    /// Visual sparkle feedback inside the open popup when a synthetic click is skipped over it.
-    pub mod Popup {
-        /// Emit a sparkle burst at the skipped CoreGraphics cursor location.
-        pub mod Sparkle {
-            action!(Update, super::super::super::ScreenPoint, false);
-        }
-    }
 }
 
 /// Native diagnostic log Actions (`Log:<Thing>:<Operation>:<Moment>`).

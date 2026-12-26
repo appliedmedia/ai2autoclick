@@ -1,11 +1,11 @@
 <!-- README.md Copyright (c) 2026:AndrewC. All Rights Reserved. Do Not Distribute. -->
 # AI2AutoClick — progress
 
-As of 2026-12-24 20:55 PST · [Active plan](<../docs/plans/2026-12-24_plan_inProgress_AI2AutoClick_Orch.md>)
+As of 2026-12-25 20:30 PST · [Active plan](<../docs/plans/2026-12-24_plan_inProgress_AI2AutoClick_Orch.md>)
 
 <!-- STATUS-START -->
 
-* **Progress:** The auto-clicker, menu-bar controls, pointing-finger icon (with four fingertip lightning bolts when clicking), popup toggle and sparkle feedback, 1.0/s default click rate, Carbon hotkey registration, System Settings Accessibility install flow, local tool connection, and signed macOS app are built and verified. Final review sign-off and sharing remain.
+* **Progress:** The auto-clicker, menu-bar controls, pointing-finger icon (with four fingertip lightning bolts when clicking), popup toggle and sparkle feedback, 1.0 clicks per second starting rate, global keyboard shortcut, System Settings Accessibility install flow, skipping clicks over its own popup and menu-bar icon, local tool connection, and signed macOS app are built and verified. Final review sign-off and sharing remain.
 * **Tasks:** 0 of 2 complete (0%); 2 remain.
 * **Average task duration:** Not enough finished tasks yet (0 finished tasks).
 * **Forecast finish:** Unavailable yet because no finished tasks have recorded durations to forecast from.
@@ -16,7 +16,7 @@ Total: 2 | Completed: 0 | Remaining: 2 | Complete: 0%.
 
 Next: Finish review fixes and verify the signed macOS app for AI2AutoClick.
 
-Checked 2026-12-24 20:55 PST.
+Checked 2026-12-25 20:30 PST.
 
 <!-- STATUS-END -->
 
@@ -41,7 +41,7 @@ Minutes of recorded work; — means no completed milestone has recorded time yet
 
 <!-- LATEST-MILESTONE-START -->
 **No milestone completed yet** · in progress.
-- **What changed:** AI2AutoClick now runs as a standalone macOS menu-bar auto-clicker with a pointing-finger icon (and four fingertip lightning bolts when active), 1.0 clicks/sec starting rate, clickable popup preview and status toggle, self-surface click exclusion with popup sparkle feedback, and direct Accessibility settings install.
+- **What changed:** AI2AutoClick now runs as a standalone macOS menu-bar auto-clicker with a pointing-finger icon (and four fingertip lightning bolts when active), 1.0 clicks per second starting rate, clickable popup preview and status toggle, skipping clicks over its own popup and menu-bar icon with popup sparkle feedback, and direct Accessibility settings install.
 - **How we checked:** Automated checks passed for clicking behavior, shortcut capture, menu-bar controls, local tool responses, and app signing.
 - **Where to try it:** No shareable build is posted yet; a signed local copy is ready for desktop testing on this Mac.
 - **Still open:** Complete final review sign-off and publish the finished app.

@@ -8,10 +8,10 @@ use crate::{
         ClickRateUpdate, Clicking, ControlResult, DEFAULT_CLICKS_PER_SEC_TENTHS, Emitter, Empty,
         EntityId, Error, Fault, Hotkey, HotkeyCaptureOutcome, HotkeyCapturePresentation,
         HotkeyConfigured, HotkeySpec, HotkeyUpdate, IdGeneration, MAX_CLICKS_PER_SEC_TENTHS,
-        ModifierFlags, ObservationSink, OwnerClosed, Registry, RegistryBuilder, Settlement,
-        StartClickingRequest, StartSource, StartupError, State, Status, StopClickingRequest,
-        StopSource, ToggleClickingRequest, Ui, UiSurfaces, clamp_stepper_rate_tenths,
-        parse_build_id, parse_ui_click_rate_input,
+        ModifierFlags, ObservationSink, OwnerClosed, Registry, RegistryBuilder, ScreenPoint,
+        Settlement, StartClickingRequest, StartSource, StartupError, State, Status,
+        StopClickingRequest, StopSource, ToggleClickingRequest, Ui, UiSurfaces,
+        clamp_stepper_rate_tenths, parse_build_id, parse_ui_click_rate_input,
     },
     scheduler::{ClickScheduler, Clock, LiveClickWorker, SystemClock},
 };
@@ -24,6 +24,9 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
+
+/// Ephemeral transient-animation callback for skipped popup clicks (`P:A:no_side_channels`, zero journal/action_id writes).
+pub type SparkleObserver = Arc<dyn Fn(ScreenPoint) + Send + Sync>;
 
 /// Dependency bundle injected into the single owner runtime.
 pub struct RuntimeDeps {
@@ -39,6 +42,8 @@ pub struct RuntimeDeps {
     pub clock: Arc<dyn Clock>,
     /// Optional write-ahead journal for durable owner sessions.
     pub journal: Option<Arc<dyn ActionJournal>>,
+    /// Optional non-journaled transient-animation sink delivering popup sparkle deltas over `NativeObserver`.
+    pub sparkle_observer: Option<SparkleObserver>,
     /// When true, spawn the live `Condvar` click worker thread; false drives clicks synchronously in tests.
     pub spawn_click_worker: bool,
 }
@@ -66,6 +71,7 @@ impl RuntimeDeps {
             hotkey_registrar,
             clock: Arc::new(SystemClock::new()),
             journal,
+            sparkle_observer: None,
             spawn_click_worker: true,
         }
     }
@@ -175,6 +181,7 @@ pub struct OwnerRuntime {
     clock: Arc<dyn Clock>,
     click_device: Arc<dyn ClickDevice>,
     hotkey_registrar: Arc<dyn HotkeyRegistrar>,
+    sparkle_observer: Option<SparkleObserver>,
 }
 
 impl OwnerRuntime {
@@ -498,7 +505,10 @@ impl OwnerRuntime {
             let state = state.clone();
             let accessibility = deps.accessibility.clone();
             builder.on::<Accessibility::Trust::Install::Begin>(move |_, events| {
-                let trusted = accessibility.request_prompt();
+                let (trusted, fault) = match accessibility.request_prompt() {
+                    Ok(trusted) => (trusted, None),
+                    Err(fault) => (accessibility.is_trusted(), Some(fault)),
+                };
                 let mut guard = state.lock().expect("owner state poisoned");
                 guard.sync_click_count();
                 guard.accessibility_revision += 1;
@@ -509,6 +519,9 @@ impl OwnerRuntime {
                 guard.reconcile_accessibility_trust(trusted);
                 let status = guard.status.clone();
                 drop(guard);
+                if let Some(fault) = fault {
+                    events.error::<Error::Native::Accessibility::Raise>(fault);
+                }
                 events.emit::<Accessibility::Trust::Install::End>(Empty {});
                 events.emit::<Accessibility::Trust::State::Update>(presentation);
                 events.emit::<Clicking::Session::State::Update>(status);
@@ -664,7 +677,7 @@ impl OwnerRuntime {
         // Optionally start live background click worker thread for production runs.
         if deps.spawn_click_worker {
             let sparkle_state = state.clone();
-            let sparkle_registry = registry.clone();
+            let sparkle_sink = deps.sparkle_observer.clone();
             let worker_state = state.clone();
             let worker_registry = registry.clone();
             let worker = LiveClickWorker::spawn(
@@ -677,8 +690,8 @@ impl OwnerRuntime {
                         let guard = sparkle_state.lock().expect("owner state poisoned");
                         guard.status.desired_on && !guard.closing
                     };
-                    if active {
-                        sparkle_registry.emit::<Ui::Popup::Sparkle::Update>(point);
+                    if active && let Some(ref observer) = sparkle_sink {
+                        observer(point);
                     }
                 }),
                 Arc::new(move |fault| {
@@ -710,6 +723,7 @@ impl OwnerRuntime {
             clock: deps.clock,
             click_device: deps.click_device,
             hotkey_registrar: deps.hotkey_registrar,
+            sparkle_observer: deps.sparkle_observer,
         })
     }
 
@@ -730,7 +744,7 @@ impl OwnerRuntime {
     /// Deterministically drive any clicks due at the current `Clock` instant (for zero-sleep unit tests).
     ///
     /// Click counts update atomically without emitting per-click root Actions (zero `action_id` exhaustion);
-    /// skipped popup clicks emit `Ui::Popup::Sparkle::Update` deterministically.
+    /// skipped popup clicks notify `sparkle_observer` transiently with zero journal writes.
     pub fn step_scheduler(&self) -> Result<u64, Fault> {
         let now = self.clock.now_nanos();
         let outcome = {
@@ -746,8 +760,10 @@ impl OwnerRuntime {
                         .fetch_add(report.emitted, Ordering::AcqRel);
                     guard.sync_click_count();
                 }
-                for point in report.sparkles {
-                    self.registry.emit::<Ui::Popup::Sparkle::Update>(point);
+                if let Some(ref observer) = self.sparkle_observer {
+                    for point in report.sparkles {
+                        observer(point);
+                    }
                 }
                 Ok(report.emitted)
             }

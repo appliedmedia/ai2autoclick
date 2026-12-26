@@ -28,6 +28,7 @@ use std::{
 struct TestAccessibility {
     trusted: AtomicBool,
     prompts: AtomicUsize,
+    fail_prompt: AtomicBool,
 }
 
 impl TestAccessibility {
@@ -35,6 +36,7 @@ impl TestAccessibility {
         Self {
             trusted: AtomicBool::new(trusted),
             prompts: AtomicUsize::new(0),
+            fail_prompt: AtomicBool::new(false),
         }
     }
 }
@@ -44,9 +46,16 @@ impl AccessibilityApi for TestAccessibility {
         self.trusted.load(Ordering::Acquire)
     }
 
-    fn request_prompt(&self) -> bool {
+    fn request_prompt(&self) -> Result<bool, Fault> {
         self.prompts.fetch_add(1, Ordering::AcqRel);
-        self.trusted.load(Ordering::Acquire)
+        if self.fail_prompt.load(Ordering::Acquire) {
+            return Err(Fault::new(
+                "accessibility_settings_open_failed",
+                "Simulated System Settings open failure.",
+                true,
+            ));
+        }
+        Ok(self.trusted.load(Ordering::Acquire))
     }
 }
 
@@ -191,6 +200,7 @@ impl FoundationWorld {
             self.clicks.clone(),
             exclusion.clone(),
         ));
+        let sparkle_slot = self.sparkles.clone();
         let runtime = OwnerRuntime::start(RuntimeDeps {
             accessibility: self.accessibility.clone(),
             click_device: gated,
@@ -198,6 +208,9 @@ impl FoundationWorld {
             hotkey_registrar: self.registrar.clone(),
             clock: self.clock.clone(),
             journal: None,
+            sparkle_observer: Some(Arc::new(move |point| {
+                sparkle_slot.lock().expect("lock").push(point);
+            })),
             spawn_click_worker: false,
         })
         .expect("start owner runtime");
@@ -234,12 +247,6 @@ impl FoundationWorld {
             .observe_action::<Clicking::Session::Quit::End>(move |closed, _| {
                 *closed_slot.lock().expect("lock") = Some(closed);
             });
-        let sparkle_slot = self.sparkles.clone();
-        runtime
-            .registry()
-            .observe_action::<Ui::Popup::Sparkle::Update>(move |point, _| {
-                sparkle_slot.lock().expect("lock").push(point);
-            });
 
         self.runtime = Some(runtime);
     }
@@ -262,6 +269,15 @@ fn owner_denied(world: &mut FoundationWorld) {
 #[given("an in-memory owner whose hotkey registrar rejects replacement shortcuts")]
 fn owner_rejecting_hotkey(world: &mut FoundationWorld) {
     world.setup(true, true);
+}
+
+#[given("an in-memory owner whose Accessibility prompt fails to open System Settings")]
+fn owner_failing_prompt(world: &mut FoundationWorld) {
+    world.setup(false, false);
+    world
+        .accessibility
+        .fail_prompt
+        .store(true, Ordering::Release);
 }
 
 #[then(expr = "the owner status is off at rate 1.0 with hotkey {string}")]
@@ -672,6 +688,35 @@ fn assert_clicks_and_total_sparkles(
     assert_eq!(
         world.sparkles.lock().expect("lock").len(),
         expected_sparkles
+    );
+}
+
+#[then(
+    expr = "the owner remains on with {int} OS clicks, {int} coalesced sparkles, and zero error events"
+)]
+fn assert_coalesced_sparkles_no_errors(
+    world: &mut FoundationWorld,
+    expected_clicks: usize,
+    expected_sparkles: usize,
+) {
+    let status = world.runtime().status();
+    assert_eq!(status.is_on, Some(true));
+    assert_eq!(status.state, State::On);
+    assert_eq!(status.click_count, expected_clicks as u64);
+    assert_eq!(world.clicks.clicks.load(Ordering::Acquire), expected_clicks);
+    assert_eq!(
+        world.sparkles.lock().expect("lock").len(),
+        expected_sparkles
+    );
+    assert_eq!(world.error_events.load(Ordering::Acquire), 0);
+}
+
+#[then(expr = "an accessibility error {string} is observed")]
+fn assert_accessibility_error_observed(world: &mut FoundationWorld, code: String) {
+    let fault = world.last_fault.lock().expect("lock");
+    assert_eq!(
+        fault.as_ref().map(|f| f.fault_code.as_str()),
+        Some(code.as_str())
     );
 }
 

@@ -30,6 +30,7 @@ private func baseProjection(
         "status": isOn ? "Clicking: On (\(rateString)/s)" : "Clicking: Off",
         "icon_asset": isOn ? "menu-on" : "menu-off",
         "preview_asset": isOn ? "preview-on" : "preview-off",
+        "toggle_help": "Click to toggle clicking on or off",
         "accessibility": "AI2AutoClick",
         "tooltip": "AI2AutoClick status",
         "error": "",
@@ -355,22 +356,34 @@ func runMenuBarContracts(assets: URL) throws {
         print("Given Accessibility, Info (i), and Log surfaces, When activated and Escape-closed, Then all native contracts pass")
     }
 
-    // 6. Popup preview/status real click toggles clicking while synthetic clicks are ignored; cgScreenRect, UpdateUiSurfaces, and sparkle burst
+    // 6. Popup preview/status real click toggles clicking while synthetic clicks are ignored; cgScreenRect, UpdateUiSurfaces, screen params, AX bypass, interleaved presses, and RunLoop-pumped sparkle burst
     do {
         var intents: [NativeIntent] = []
         var injectedEvent: NSEvent? = nil
         var popupOpen = false
+        var primaryHeight: CGFloat = 900
         let popupFrame = NSRect(x: 100, y: 584, width: 264, height: 276) // CG: x=100, y=900-(584+276)=40
         let statusFrame = NSRect(x: 1200, y: 876, width: 28, height: 24) // CG: x=1200, y=900-(876+24)=0
-        let primaryHeight: CGFloat = 900
 
-        // Verify pure AppKit -> CoreGraphics conversion and inverse point conversion
+        // Verify pure AppKit -> CoreGraphics conversion (primary, secondary above, secondary right, invalid) and inverse point conversion
         let convertedPopup = MenuBarController.cgScreenRect(for: popupFrame, primaryScreenHeight: primaryHeight)
         try expect(convertedPopup == NativeScreenRect(x: 100, y: 40, width: 264, height: 276),
                    "cgScreenRect must flip AppKit bottom-left Y to CoreGraphics top-left Y")
         let convertedStatus = MenuBarController.cgScreenRect(for: statusFrame, primaryScreenHeight: primaryHeight)
         try expect(convertedStatus == NativeScreenRect(x: 1200, y: 0, width: 28, height: 24),
                    "cgScreenRect must map top menu-bar rect to CG y=0")
+        let abovePrimary = MenuBarController.cgScreenRect(
+            for: NSRect(x: 200, y: 950, width: 264, height: 276),
+            primaryScreenHeight: primaryHeight
+        )
+        try expect(abovePrimary == NativeScreenRect(x: 200, y: -326, width: 264, height: 276),
+                   "cgScreenRect must map secondary display above primary to negative CoreGraphics Y")
+        let rightOfPrimary = MenuBarController.cgScreenRect(
+            for: NSRect(x: 1500, y: 400, width: 264, height: 276),
+            primaryScreenHeight: primaryHeight
+        )
+        try expect(rightOfPrimary == NativeScreenRect(x: 1500, y: 224, width: 264, height: 276),
+                   "cgScreenRect must preserve positive X offset on secondary display to the right of primary")
         try expect(MenuBarController.cgScreenRect(for: NSRect(x: 0, y: 0, width: 0, height: 10), primaryScreenHeight: primaryHeight) == nil,
                    "cgScreenRect must reject zero-width rects")
         let inversePoint = MenuBarController.appKitScreenPoint(fromCGPoint: NSPoint(x: 180, y: 150), primaryScreenHeight: primaryHeight)
@@ -387,8 +400,10 @@ func runMenuBarContracts(assets: URL) throws {
             emit: { intents.append($0) },
             terminate: {}
         )
-        let (text, flags) = baseProjection(isOn: false, rateTenths: 10, installed: true)
+        let (text, flags) = baseProjection(isOn: false, rateTenths: 10, installed: false)
         controller.render(text: text, flags: flags)
+        try expect(controller.preview.toolTip == "Click to toggle clicking on or off",
+                   "preview tooltip must come from Rust-projected toggle_help")
 
         // Initial render reports statusItem surface with popup=nil
         let initialSurface = intents.last { if case .updateUiSurfaces = $0 { return true }; return false }
@@ -408,11 +423,23 @@ func runMenuBarContracts(assets: URL) throws {
             throw MenuContractFailure.failed("popoverDidShow must emit updateUiSurfaces with converted popup bounds")
         }
 
+        // Display reconfiguration updates UpdateUiSurfaces automatically (ARCH-4)
+        primaryHeight = 1080
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        let resizedSurface = intents.last { if case .updateUiSurfaces = $0 { return true }; return false }
+        guard case .updateUiSurfaces(let resizedPopup, let resizedStatus) = resizedSurface,
+              resizedPopup == NativeScreenRect(x: 100, y: 220, width: 264, height: 276),
+              resizedStatus == NativeScreenRect(x: 1200, y: 180, width: 28, height: 24) else {
+            throw MenuContractFailure.failed("didChangeScreenParametersNotification must refresh UpdateUiSurfaces")
+        }
+        primaryHeight = 900
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+
         // Synthetic click helper (in-memory CGEvent with eventSourceUserData == syntheticClickUserData())
-        func makeClickEvent(synthetic: Bool) -> NSEvent? {
+        func makeClickEvent(type: CGEventType = .leftMouseUp, synthetic: Bool) -> NSEvent? {
             guard let cg = CGEvent(
                 mouseEventSource: nil,
-                mouseType: .leftMouseUp,
+                mouseType: type,
                 mouseCursorPosition: CGPoint(x: 180, y: 150),
                 mouseButton: .left
             ) else { return nil }
@@ -422,31 +449,71 @@ func runMenuBarContracts(assets: URL) throws {
             return NSEvent(cgEvent: cg)
         }
 
-        let syntheticEvent = makeClickEvent(synthetic: true)
-        let realEvent = makeClickEvent(synthetic: false)
-        try expect(syntheticEvent != nil && MenuBarController.isSyntheticClick(syntheticEvent),
+        let syntheticDown = makeClickEvent(type: .leftMouseDown, synthetic: true)
+        let syntheticUp = makeClickEvent(type: .leftMouseUp, synthetic: true)
+        let realEvent = makeClickEvent(type: .leftMouseUp, synthetic: false)
+        try expect(syntheticUp != nil && MenuBarController.isSyntheticClick(syntheticUp),
                    "synthetic CGEvent stamped with syntheticClickUserData must be detected as synthetic")
         try expect(realEvent != nil && !MenuBarController.isSyntheticClick(realEvent),
                    "unstamped CGEvent must be treated as a real user click")
 
-        // Synthetic clicks on status icon and popup toggle MUST be ignored
+        // Synthetic clicks on status icon AND all mouse-driven popover actions MUST be ignored (QUAL-6)
         intents.removeAll()
-        injectedEvent = syntheticEvent
+        injectedEvent = syntheticUp
         controller.statusIconClicked()
-        controller.handlePopupToggleClick(event: syntheticEvent)
-        try expect(intents.isEmpty, "synthetic clicks on status bar or popup controls must emit zero intents")
+        controller.handlePopupToggleClick(event: syntheticUp)
+        controller.hotkeyButtonPressed()
+        controller.installAccessibilityPressed()
+        controller.showInfo()
+        controller.showLog()
+        controller.quit()
+        controller.rateStepperChanged()
+        try expect(intents.isEmpty, "synthetic clicks on status bar or popover controls must emit zero intents")
 
-        // Real click on preview & statusLine accessibility press MUST emit .toggleFromPopup
-        injectedEvent = realEvent
-        controller.handlePopupToggleClick(event: realEvent)
-        try expect(controller.preview.accessibilityRole() == .button, "preview icon must expose button role")
-        try expect(controller.statusLine.accessibilityRole() == .button, "statusLine must expose button role")
+        // Accessibility actions MUST succeed even when currentEvent() is a stale synthetic event (QUAL-6)
         _ = controller.preview.accessibilityPerformPress()
         _ = controller.statusLine.accessibilityPerformPress()
-        let toggleCount = intents.filter { if case .toggleFromPopup = $0 { return true }; return false }.count
-        try expect(toggleCount == 3, "real popup preview/status clicks and accessibility press must emit toggleFromPopup")
+        let axAction = controller.button.accessibilityCustomActions()?.first
+        try expect(axAction?.handler?() == true, "status button AX custom action must succeed with stale synthetic currentEvent")
+        let axToggles = intents.filter { if case .toggleFromPopup = $0 { return true }; return false }.count
+        let axStops = intents.filter { if case .stopFromMenuBar = $0 { return true }; return false }.count
+        try expect(axToggles == 2 && axStops == 1,
+                   "AX presses on preview, statusLine, and status button must bypass synthetic currentEvent filtering")
 
-        // Sparkle delta projection triggers burst overlay at converted local point without emitting any intent
+        // Interleaved synthetic mouseDown/mouseUp during a real user press must NOT cancel the real click (QUAL-4)
+        intents.removeAll()
+        injectedEvent = realEvent
+        if let realDown = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 110, y: 180),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 10,
+            clickCount: 1,
+            pressure: 1.0
+        ), let realUp = NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: NSPoint(x: 110, y: 180),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 11,
+            clickCount: 1,
+            pressure: 0.0
+        ), let synthDown = syntheticDown, let synthUp = syntheticUp {
+            controller.preview.mouseDown(with: realDown)
+            controller.preview.mouseDown(with: synthDown)
+            controller.preview.mouseUp(with: synthUp)
+            controller.preview.mouseUp(with: realUp)
+        }
+        let interleavedToggles = intents.filter { if case .toggleFromPopup = $0 { return true }; return false }.count
+        try expect(interleavedToggles == 1,
+                   "interleaved synthetic clicks during a real press on preview must not cancel the real click")
+
+        // Sparkle delta projection persists across RunLoop tick (not 0ms!), clears on popoverWillClose, and auto-removes after animation (ARCH-2/QUAL-1)
         intents.removeAll()
         controller.render(
             text: ["sparkle_x": "180.00", "sparkle_y": "150.00", "sparkle_seq": "1"],
@@ -456,10 +523,11 @@ func runMenuBarContracts(assets: URL) throws {
         try expect(controller.sparkleBurstCount == 1, "sparkle delta must trigger one burst overlay")
         try expect(controller.lastSparkleLocalPoint == NSPoint(x: 80, y: 166),
                    "sparkle local point must convert CG (180,150) inside popup AppKit (100,584) to (80,166)")
-        let hasSparkleLayer = controller.popover.contentViewController?.view.layer?.sublayers?.contains(where: { $0.name == "ai2ac.sparkle" }) == true
-        try expect(hasSparkleLayer, "sparkle burst must attach non-interactive CALayer sublayer to popover contentView")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let stillAliveMidAnimation = controller.popover.contentViewController?.view.layer?.sublayers?.contains(where: { $0.name == "ai2ac.sparkle" }) == true
+        try expect(stillAliveMidAnimation, "sparkle CALayer must remain alive mid-animation after RunLoop tick (not removed at 0ms)")
 
-        // Closing popover clears popup exclusion rect immediately
+        // Closing popover clears popup exclusion rect AND any in-flight sparkle sublayers immediately
         popupOpen = false
         controller.popoverWillClose(Notification(name: NSPopover.willCloseNotification))
         let closedSurface = intents.last { if case .updateUiSurfaces = $0 { return true }; return false }
@@ -468,7 +536,19 @@ func runMenuBarContracts(assets: URL) throws {
               closedStatus == convertedStatus else {
             throw MenuContractFailure.failed("popoverWillClose must clear popup surface bounds")
         }
-        print("Given popup toggle, synthetic click filtering, UI surface reporting, and sparkle deltas, When exercised, Then all contracts pass")
+        let remainingAfterClose = controller.popover.contentViewController?.view.layer?.sublayers?.contains(where: { $0.name == "ai2ac.sparkle" }) == true
+        try expect(!remainingAfterClose, "popoverWillClose must clear in-flight sparkle sublayers immediately")
+
+        // Re-open and verify automatic post-animation sparkle cleanup after RunLoop runs past duration
+        popupOpen = true
+        controller.render(
+            text: ["sparkle_x": "180.00", "sparkle_y": "150.00", "sparkle_seq": "2"],
+            flags: [:]
+        )
+        RunLoop.main.run(until: Date().addingTimeInterval(0.55))
+        let remainingAfterFinish = controller.popover.contentViewController?.view.layer?.sublayers?.contains(where: { $0.name == "ai2ac.sparkle" }) == true
+        try expect(!remainingAfterFinish, "sparkle CALayer must auto-remove cleanly after animation completes")
+        print("Given popup toggle, synthetic click filtering, AX bypass, multi-display bounds, and RunLoop-pumped sparkle bursts, When exercised, Then all contracts pass")
     }
 }
 #endif
