@@ -915,19 +915,17 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
         coreFade.isRemovedOnCompletion = false
         container.addSublayer(core)
 
-        // Attach container AND add all animations inside the same CATransaction so completion fires at 0.35s, not 0ms (ARCH-2/QUAL-1).
+        // Add container and all three animations in one CATransaction, then remove deterministically after duration + 0.05s
+        // (avoids Core Animation's 0ms CATransaction.setCompletionBlock quirk on newly attached/offscreen layers; ARCH-2/QUAL-1).
         CATransaction.begin()
         CATransaction.setAnimationDuration(duration)
-        CATransaction.setCompletionBlock { [weak container] in
-            container?.removeFromSuperlayer()
-        }
         hostLayer.addSublayer(container)
         ring.add(ringGroup, forKey: "ringBurst")
         rays.add(raysGroup, forKey: "raysBurst")
         core.add(coreFade, forKey: "coreFade")
         CATransaction.commit()
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.15) { [weak container] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.05) { [weak container] in
             container?.removeFromSuperlayer()
         }
 
