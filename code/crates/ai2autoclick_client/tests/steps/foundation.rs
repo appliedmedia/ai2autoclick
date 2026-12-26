@@ -140,6 +140,7 @@ struct FoundationWorld {
     error_events: Arc<AtomicUsize>,
     closed: Arc<Mutex<Option<OwnerClosed>>>,
     sparkles: Arc<Mutex<Vec<ScreenPoint>>>,
+    surfaces: UiSurfaces,
 }
 
 impl std::fmt::Debug for FoundationWorld {
@@ -162,6 +163,7 @@ impl Default for FoundationWorld {
             error_events: Arc::new(AtomicUsize::new(0)),
             closed: Arc::new(Mutex::new(None)),
             sparkles: Arc::new(Mutex::new(Vec::new())),
+            surfaces: UiSurfaces::default(),
         }
     }
 }
@@ -181,6 +183,7 @@ impl FoundationWorld {
         self.error_events = Arc::new(AtomicUsize::new(0));
         self.closed = Arc::new(Mutex::new(None));
         self.sparkles = Arc::new(Mutex::new(Vec::new()));
+        self.surfaces = UiSurfaces::default();
 
         let exclusion = ClickExclusion::new();
         let gated = Arc::new(GatedClickDevice::with_exclusion(
@@ -599,37 +602,32 @@ fn popup_toggle(world: &mut FoundationWorld) {
         });
 }
 
-#[given(
-    expr = "UI surfaces set popup x {float} y {float} width {float} height {float} and status item x {float} y {float} width {float} height {float}"
-)]
-fn set_ui_surfaces(
-    world: &mut FoundationWorld,
-    px: f64,
-    py: f64,
-    pw: f64,
-    ph: f64,
-    sx: f64,
-    sy: f64,
-    sw: f64,
-    sh: f64,
-) {
+#[given(expr = "popup surface is at x {float} y {float} width {float} height {float}")]
+fn set_popup_surface(world: &mut FoundationWorld, x: f64, y: f64, width: f64, height: f64) {
+    world.surfaces.popup = Some(ScreenRect {
+        x,
+        y,
+        width,
+        height,
+    });
     world
         .runtime()
         .registry()
-        .emit::<Ui::Surfaces::Bounds::Update>(UiSurfaces {
-            popup: Some(ScreenRect {
-                x: px,
-                y: py,
-                width: pw,
-                height: ph,
-            }),
-            status_item: Some(ScreenRect {
-                x: sx,
-                y: sy,
-                width: sw,
-                height: sh,
-            }),
-        });
+        .emit::<Ui::Surfaces::Bounds::Update>(world.surfaces);
+}
+
+#[given(expr = "status item surface is at x {float} y {float} width {float} height {float}")]
+fn set_status_item_surface(world: &mut FoundationWorld, x: f64, y: f64, width: f64, height: f64) {
+    world.surfaces.status_item = Some(ScreenRect {
+        x,
+        y,
+        width,
+        height,
+    });
+    world
+        .runtime()
+        .registry()
+        .emit::<Ui::Surfaces::Bounds::Update>(world.surfaces);
 }
 
 #[given(expr = "cursor moves to x {float} y {float}")]

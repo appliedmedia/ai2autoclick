@@ -104,7 +104,8 @@ Feature: AI2AutoClick core owner foundation
 
   Scenario: Clicks over open popup skip OS emission, emit sparkles, and resume clicking outside popup
     Given an in-memory owner with Accessibility trusted
-    And UI surfaces set popup x 100 y 40 width 264 height 276 and status item x 1200 y 0 width 28 height 24
+    And popup surface is at x 100 y 40 width 264 height 276
+    And status item surface is at x 1200 y 0 width 28 height 24
     And cursor moves to x 180 y 150
     When the popup toggle is triggered
     And virtual time advances by 2000ms and scheduler steps
@@ -115,7 +116,8 @@ Feature: AI2AutoClick core owner foundation
 
   Scenario: Clicks over status item skip OS emission with zero sparkles while clicking stays on
     Given an in-memory owner with Accessibility trusted
-    And UI surfaces set popup x 100 y 40 width 264 height 276 and status item x 1200 y 0 width 28 height 24
+    And popup surface is at x 100 y 40 width 264 height 276
+    And status item surface is at x 1200 y 0 width 28 height 24
     And cursor moves to x 1210 y 12
     When the global hotkey triggers
     And virtual time advances by 2000ms and scheduler steps
