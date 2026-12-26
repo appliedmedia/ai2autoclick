@@ -444,7 +444,6 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
     private weak var observedStatusWindow: NSWindow?
     private var lastReportedPopup: NativeScreenRect?
     private var lastReportedStatusItem: NativeScreenRect?
-    private var hasReportedSurfaces = false
     private var lastSparkleSeq: UInt64 = 0
     private(set) var sparkleBurstCount: Int = 0
     private(set) var lastSparkleLocalPoint: NSPoint?
@@ -791,10 +790,9 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
             statusAppKitRect.flatMap { Self.cgScreenRect(for: $0, primaryScreenHeight: height) }
         }
 
-        if hasReportedSurfaces && lastReportedPopup == popupCG && lastReportedStatusItem == statusCG {
+        if lastReportedPopup == popupCG && lastReportedStatusItem == statusCG {
             return
         }
-        hasReportedSurfaces = true
         lastReportedPopup = popupCG
         lastReportedStatusItem = statusCG
         emit(.updateUiSurfaces(popup: popupCG, statusItem: statusCG))
@@ -1380,9 +1378,7 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
         hasProjection = true
         button.isEnabled = true
         ensureStatusWindowObservers()
-        if !hasReportedSurfaces {
-            reportUiSurfaces()
-        }
+        reportUiSurfaces()
         button.setAccessibilityLabel(accessible)
         button.setAccessibilityValue(status)
         button.setAccessibilityHelp(tooltip)
