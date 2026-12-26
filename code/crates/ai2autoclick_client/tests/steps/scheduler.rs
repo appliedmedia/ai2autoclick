@@ -93,9 +93,11 @@ impl VirtualSteppingPopupDevice {
 impl ClickDevice for VirtualSteppingPopupDevice {
     fn emit_left_click(&self) -> Result<ClickOutcome, Fault> {
         let count = self.seen.fetch_add(1, Ordering::AcqRel) + 1;
-        if count < self.limit {
-            self.clock.advance(Duration::from_nanos(self.step_nanos));
-        } else {
+        if count > self.limit {
+            return Ok(ClickOutcome::SkippedInStatusItem);
+        }
+        self.clock.advance(Duration::from_nanos(self.step_nanos));
+        if count == self.limit {
             let mut finished = self.done.0.lock().expect("done lock");
             *finished = true;
             self.done.1.notify_all();
