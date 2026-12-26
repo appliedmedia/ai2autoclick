@@ -422,10 +422,10 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
     private let pressedMouseButtons: () -> Int
     private let mouseLocation: () -> NSPoint
     private let uptime: () -> TimeInterval
-    private let currentEvent: () -> NSEvent?
-    private let primaryScreenHeightProvider: () -> CGFloat?
-    private let popupScreenRectOverride: (() -> NSRect?)?
-    private let statusItemScreenRectOverride: (() -> NSRect?)?
+    private let currentEvent: @MainActor () -> NSEvent?
+    private let primaryScreenHeightProvider: @MainActor () -> CGFloat?
+    private let popupScreenRectOverride: (@MainActor () -> NSRect?)?
+    private let statusItemScreenRectOverride: (@MainActor () -> NSRect?)?
     private let orderStatusHover: @MainActor (NSPanel) -> Void
     private let scheduleHoverTimer: @MainActor (Timer) -> Void
     private let images: [String: NSImage]
@@ -463,10 +463,10 @@ final class MenuBarController: NSObject, NSWindowDelegate, NSPopoverDelegate, NS
         pressedMouseButtons: @escaping () -> Int = { NSEvent.pressedMouseButtons },
         mouseLocation: @escaping () -> NSPoint = { NSEvent.mouseLocation },
         uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        currentEvent: @escaping () -> NSEvent? = { NSApp?.currentEvent },
-        primaryScreenHeight: @escaping () -> CGFloat? = { MenuBarController.primaryDisplayHeight() },
-        popupScreenRect: (() -> NSRect?)? = nil,
-        statusItemScreenRect: (() -> NSRect?)? = nil,
+        currentEvent: @escaping @MainActor () -> NSEvent? = { NSApp?.currentEvent },
+        primaryScreenHeight: @escaping @MainActor () -> CGFloat? = { MenuBarController.primaryDisplayHeight() },
+        popupScreenRect: (@MainActor () -> NSRect?)? = nil,
+        statusItemScreenRect: (@MainActor () -> NSRect?)? = nil,
         orderStatusHover: @escaping @MainActor (NSPanel) -> Void = { $0.orderFrontRegardless() },
         scheduleHoverTimer: @escaping @MainActor (Timer) -> Void = { RunLoop.main.add($0, forMode: .common) },
         emit: @escaping (NativeIntent) -> Void,
